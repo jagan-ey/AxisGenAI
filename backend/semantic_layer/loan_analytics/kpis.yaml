@@ -1,0 +1,195 @@
+# ════════════════════════════════════════════════════════════════════════════
+# KPI Definitions — Loan Analytics Domain
+# Certified business KPIs with exact SQL formulas for consistent reporting.
+# Referenced by SemanticLayerService when user asks for KPI values.
+# ════════════════════════════════════════════════════════════════════════════
+
+kpis:
+
+  # ── Portfolio Health KPIs ──────────────────────────────────────────────────
+  - name: Total AUM (Assets Under Management)
+    description: Total outstanding principal across all active loans
+    formula: >
+      SELECT SUM(outstanding_principal) AS total_aum
+      FROM FACT_LOAN_DAILY_SNAPSHOT
+      WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LOAN_DAILY_SNAPSHOT)
+    unit: currency
+    frequency: daily
+    synonyms: [AUM, total portfolio, portfolio size, total assets, book size]
+    dimensions: [product, branch, customer_segment, regulatory_classification]
+
+  - name: Gross NPA Ratio (GNPA%)
+    description: >
+      Percentage of gross NPAs to total gross advances.
+      Regulatory KPI reported quarterly.
+    formula: >
+      SELECT
+        SUM(CASE WHEN rc.asset_classification IN ('Substandard','Doubtful','Loss') 
+            THEN s.outstanding_principal ELSE 0 END) * 100.0
+        / NULLIF(SUM(s.outstanding_principal), 0) AS gnpa_pct
+      FROM FACT_LOAN_DAILY_SNAPSHOT s
+      LEFT JOIN DIM_REGULATORY_CLASSIFICATION rc 
+        ON s.dim_regulatory_classification_id = rc.dim_regulatory_classification_id
+      WHERE s.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LOAN_DAILY_SNAPSHOT)
+    unit: percentage
+    frequency: daily
+    threshold_warning: 5.0
+    threshold_critical: 10.0
+    synonyms: [GNPA, gross NPA ratio, gross NPA percentage, NPA ratio]
+    dimensions: [product, branch, customer_segment]
+
+  - name: Net NPA Ratio (NNPA%)
+    description: >
+      Percentage of net NPAs (gross NPA minus provisions) to net advances.
+    formula: >
+      SELECT
+        (SUM(CASE WHEN rc.asset_classification IN ('Substandard','Doubtful','Loss')
+            THEN s.outstanding_principal ELSE 0 END)
+         - ISNULL(SUM(p.provision_amount), 0)) * 100.0
+        / NULLIF(SUM(s.outstanding_principal) - ISNULL(SUM(p.provision_amount), 0), 0) AS nnpa_pct
+      FROM FACT_LOAN_DAILY_SNAPSHOT s
+      LEFT JOIN DIM_REGULATORY_CLASSIFICATION rc 
+        ON s.dim_regulatory_classification_id = rc.dim_regulatory_classification_id
+      LEFT JOIN FACT_PROVISIONING_SNAPSHOT p 
+        ON s.dim_loan_account_id = p.dim_loan_account_id
+        AND p.snapshot_date = s.snapshot_date
+      WHERE s.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LOAN_DAILY_SNAPSHOT)
+    unit: percentage
+    frequency: daily
+    synonyms: [NNPA, net NPA ratio, net NPA percentage]
+
+  - name: Provision Coverage Ratio (PCR)
+    description: Ratio of provision held to gross NPA outstanding
+    formula: >
+      SELECT
+        SUM(p.provision_amount) * 100.0
+        / NULLIF(SUM(s.outstanding_principal), 0) AS pcr_pct
+      FROM FACT_PROVISIONING_SNAPSHOT p
+      JOIN FACT_LOAN_DAILY_SNAPSHOT s 
+        ON p.dim_loan_account_id = s.dim_loan_account_id
+        AND p.snapshot_date = s.snapshot_date
+      JOIN DIM_REGULATORY_CLASSIFICATION rc 
+        ON s.dim_regulatory_classification_id = rc.dim_regulatory_classification_id
+      WHERE rc.asset_classification IN ('Substandard','Doubtful','Loss')
+        AND s.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LOAN_DAILY_SNAPSHOT)
+    unit: percentage
+    frequency: daily
+    threshold_warning: 70.0
+    synonyms: [PCR, provision coverage, coverage ratio]
+
+  # ── Origination KPIs ───────────────────────────────────────────────────────
+  - name: Approval Rate
+    description: Percentage of applications approved out of total received
+    formula: >
+      SELECT
+        COUNT(CASE WHEN application_status = 'APPROVED' THEN 1 END) * 100.0
+        / NULLIF(COUNT(*), 0) AS approval_rate_pct
+      FROM FACT_LOAN_APPLICATION
+    unit: percentage
+    frequency: monthly
+    synonyms: [sanction rate, acceptance rate, approval percentage]
+    dimensions: [product, branch, channel, time_period]
+
+  - name: Average Ticket Size
+    description: Average loan amount for approved/disbursed applications
+    formula: >
+      SELECT AVG(applied_amount) AS avg_ticket_size
+      FROM FACT_LOAN_APPLICATION
+      WHERE application_status IN ('APPROVED', 'DISBURSED')
+    unit: currency
+    frequency: monthly
+    synonyms: [average loan size, avg loan amount, ticket size, average disbursement]
+
+  - name: Disbursement Volume
+    description: Total loan amount disbursed in the period
+    formula: >
+      SELECT SUM(applied_amount) AS total_disbursed
+      FROM FACT_LOAN_APPLICATION
+      WHERE application_status = 'DISBURSED'
+    unit: currency
+    frequency: monthly
+    synonyms: [total disbursement, disbursed amount, disbursement value]
+
+  # ── Delinquency KPIs ───────────────────────────────────────────────────────
+  - name: Delinquency Rate
+    description: Percentage of accounts with DPD > 0
+    formula: >
+      SELECT
+        COUNT(CASE WHEN dpd_days > 0 THEN 1 END) * 100.0
+        / NULLIF(COUNT(*), 0) AS delinquency_rate_pct
+      FROM FACT_DPD_HISTORY
+      WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_DPD_HISTORY)
+    unit: percentage
+    frequency: daily
+    synonyms: [overdue rate, past due rate, delinquent percentage]
+    dimensions: [product, branch, dpd_bucket]
+
+  - name: SMA-2 Rate
+    description: Percentage of accounts in SMA-2 (61-90 DPD) — pre-NPA stress indicator
+    formula: >
+      SELECT
+        COUNT(CASE WHEN dpd_days BETWEEN 61 AND 90 THEN 1 END) * 100.0
+        / NULLIF(COUNT(*), 0) AS sma2_rate_pct
+      FROM FACT_DPD_HISTORY
+      WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_DPD_HISTORY)
+    unit: percentage
+    frequency: daily
+    synonyms: [SMA2, SMA-2 ratio, pre-NPA rate, stress rate]
+
+  - name: Fresh Slippage
+    description: Value of loans newly classified as NPA in the period
+    formula: >
+      SELECT SUM(outstanding_at_event) AS fresh_slippage_amount
+      FROM FACT_NPA_EVENT
+      WHERE event_type = 'SLIPPAGE'
+    unit: currency
+    frequency: monthly
+    synonyms: [new NPA, NPA additions, fresh NPA, slippage amount]
+
+  # ── Collection KPIs ────────────────────────────────────────────────────────
+  - name: Collection Efficiency
+    description: Percentage of demanded amount successfully collected
+    formula: >
+      SELECT
+        SUM(amount_collected) * 100.0 / NULLIF(SUM(amount_due), 0) AS collection_efficiency_pct
+      FROM FACT_COLLECTION_ACTIVITY
+    unit: percentage
+    frequency: monthly
+    synonyms: [collection rate, recovery efficiency, collection ratio]
+    dimensions: [branch, collector, outcome]
+
+  - name: PTP Kept Rate
+    description: Percentage of promises to pay that were honored
+    formula: >
+      SELECT
+        COUNT(CASE WHEN ptp_status = 'KEPT' THEN 1 END) * 100.0
+        / NULLIF(COUNT(*), 0) AS ptp_kept_rate_pct
+      FROM FACT_PROMISE_TO_PAY
+    unit: percentage
+    frequency: monthly
+    synonyms: [promise kept rate, PTP success, PTP fulfillment]
+
+  # ── Risk KPIs ──────────────────────────────────────────────────────────────
+  - name: Average LTV
+    description: Average Loan-to-Value ratio across portfolio
+    formula: >
+      SELECT AVG(ltv_ratio) AS avg_ltv
+      FROM FACT_LTV_SNAPSHOT
+      WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LTV_SNAPSHOT)
+    unit: percentage
+    frequency: daily
+    threshold_warning: 80.0
+    synonyms: [average loan to value, LTV ratio, portfolio LTV]
+
+  - name: Write-Off Rate
+    description: Value of loans written off as percentage of total portfolio
+    formula: >
+      SELECT
+        SUM(w.write_off_amount) * 100.0
+        / NULLIF((SELECT SUM(outstanding_principal) FROM FACT_LOAN_DAILY_SNAPSHOT
+                  WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LOAN_DAILY_SNAPSHOT)), 0)
+        AS writeoff_rate_pct
+      FROM FACT_WRITE_OFF_EVENT w
+    unit: percentage
+    frequency: quarterly
+    synonyms: [write-off ratio, bad debt rate, loss rate]

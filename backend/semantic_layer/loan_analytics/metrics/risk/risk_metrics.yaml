@@ -1,0 +1,338 @@
+# Risk Metrics — CAM Scores, Write-Offs, Settlements, Restructuring, Exposure
+
+# ── Average Bureau Score ────────────────────────────────────────────────────
+name: average_bureau_score
+id: metric_loan_023
+version: "1.0.0"
+category: risk
+
+definition: "Average credit bureau score for loan applicants"
+formula: "AVG(bureau_score)"
+
+data_type: decimal
+unit: score
+grain: application_snapshot
+
+source_table: FACT_CAM_RISK_SCORE
+source_column: bureau_score
+
+dimensions:
+  - risk_grade
+  - product_name
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - risk_grade
+
+certified: true
+owner: Risk Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the average CIBIL score of new applicants?"
+  - "Show bureau score distribution by risk grade"
+
+---
+# ── Write-Off Amount ────────────────────────────────────────────────────────
+name: write_off_amount
+id: metric_loan_024
+version: "1.0.0"
+category: risk
+
+definition: "Total amount written off"
+formula: "SUM(write_off_amount)"
+
+data_type: decimal
+unit: currency
+grain: event
+
+source_table: FACT_WRITE_OFF_EVENT
+source_column: write_off_amount
+
+dimensions:
+  - write_off_reason
+  - loan_account_id
+  - product_name
+  - branch_name
+  - event_date
+  - snapshot_date
+
+allowed_filters:
+  - event_date
+  - write_off_reason
+
+certified: true
+owner: Finance & Risk Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total write-off amount this fiscal year?"
+  - "Show write-offs by reason"
+  - "Which branch has the highest write-off?"
+
+---
+# ── Settlement Amount ───────────────────────────────────────────────────────
+name: settlement_amount
+id: metric_loan_025
+version: "1.0.0"
+category: risk
+
+definition: "Total amount settled through OTS/negotiated settlements"
+formula: "SUM(settlement_amount)"
+
+data_type: decimal
+unit: currency
+grain: event
+
+source_table: FACT_SETTLEMENT_EVENT
+source_column: settlement_amount
+
+dimensions:
+  - settlement_type
+  - loan_account_id
+  - event_date
+  - snapshot_date
+
+allowed_filters:
+  - event_date
+  - settlement_type
+
+certified: true
+owner: Collections & Legal Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total settlement amount this quarter?"
+  - "Show settlements by type (OTS, full, partial)"
+
+---
+# ── Restructured Loan Count ────────────────────────────────────────────────
+name: restructured_loan_count
+id: metric_loan_026
+version: "1.0.0"
+category: risk
+
+definition: "Number of loans that were restructured"
+formula: "COUNT(fact_restructuring_event_id)"
+
+data_type: integer
+unit: loans
+grain: event
+
+source_table: FACT_RESTRUCTURING_EVENT
+source_column: fact_restructuring_event_id
+
+dimensions:
+  - restructuring_reason
+  - loan_account_id
+  - product_name
+  - event_date
+  - snapshot_date
+
+allowed_filters:
+  - event_date
+  - restructuring_reason
+
+certified: true
+owner: Risk & Restructuring Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "How many loans were restructured this year?"
+  - "Show restructuring breakdown by reason"
+  - "What is the restructuring trend over time?"
+
+---
+# ── Customer Exposure ───────────────────────────────────────────────────────
+name: total_customer_exposure
+id: metric_loan_027
+version: "1.0.0"
+category: risk
+
+definition: "Total exposure of a customer across all loan products"
+formula: "SUM(total_exposure)"
+
+data_type: decimal
+unit: currency
+grain: snapshot
+
+source_table: FACT_CUSTOMER_EXPOSURE_SNAPSHOT
+source_column: total_exposure
+
+dimensions:
+  - customer_name
+  - risk_segment
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - risk_segment
+
+certified: true
+owner: Credit Risk Team
+effective_from: "2024-01-01"
+deprecated: false
+
+notes:
+  - "Aggregated across all products for a single customer"
+  - "Used for limit monitoring and concentration risk"
+
+example_queries:
+  - "What is the total customer exposure by risk segment?"
+  - "Show top 10 customers by exposure"
+  - "What is the exposure trend for corporate customers?"
+
+---
+# ── Legal Case Count ────────────────────────────────────────────────────────
+name: legal_case_count
+id: metric_loan_028
+version: "1.0.0"
+category: risk
+
+definition: "Number of active legal proceedings"
+formula: "COUNT(DISTINCT legal_case_id)"
+
+data_type: integer
+unit: cases
+grain: case
+
+source_table: FACT_LEGAL_CASE
+source_column: legal_case_id
+
+dimensions:
+  - status
+  - court_name
+  - branch_name
+  - snapshot_date
+
+allowed_filters:
+  - filing_date
+  - status
+
+certified: true
+owner: Legal Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "How many legal cases are currently open?"
+  - "Show legal case count by court"
+
+---
+# ── GL Loan Balance ─────────────────────────────────────────────────────────
+name: gl_loan_balance
+id: metric_loan_029
+version: "1.0.0"
+category: risk
+
+definition: "General ledger loan balance for reconciliation"
+formula: "SUM(principal_gl_balance + interest_gl_balance)"
+
+data_type: decimal
+unit: currency
+grain: snapshot
+
+source_table: FACT_GL_LOAN_BALANCE_SNAPSHOT
+source_column: principal_gl_balance
+
+dimensions:
+  - gl_account_name
+  - gl_category
+  - loan_account_id
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - gl_category
+
+certified: true
+owner: Finance Team
+effective_from: "2024-01-01"
+deprecated: false
+
+notes:
+  - "Must reconcile with FACT_LOAN_DAILY_SNAPSHOT balances"
+
+example_queries:
+  - "What is the GL balance for loan principal?"
+  - "Show GL vs sub-ledger reconciliation"
+
+---
+# ── Moratorium Count ────────────────────────────────────────────────────────
+name: moratorium_count
+id: metric_loan_030
+version: "1.0.0"
+category: risk
+
+definition: "Number of loans currently under moratorium"
+formula: "COUNT(DISTINCT loan_account_id)"
+
+data_type: integer
+unit: loans
+grain: period
+
+source_table: FACT_MORATORIUM_PERIOD
+source_column: loan_account_id
+
+dimensions:
+  - loan_account_id
+  - product_name
+  - start_date
+  - end_date
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+
+certified: true
+owner: Risk Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "How many loans are under moratorium?"
+  - "What is the total moratorium exposure?"
+
+---
+# ── Data Quality Issues ─────────────────────────────────────────────────────
+name: data_quality_issue_count
+id: metric_loan_031
+version: "1.0.0"
+category: governance
+
+definition: "Number of data quality issues detected"
+formula: "COUNT(fact_data_quality_issue_id)"
+
+data_type: integer
+unit: issues
+grain: issue
+
+source_table: FACT_DATA_QUALITY_ISSUE
+source_column: fact_data_quality_issue_id
+
+dimensions:
+  - entity_type
+  - issue_type
+  - severity
+  - resolved_flag
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - severity
+  - resolved_flag
+
+certified: true
+owner: Data Governance Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "How many unresolved data quality issues are there?"
+  - "Show DQ issues by severity"
+  - "What entity types have the most issues?"

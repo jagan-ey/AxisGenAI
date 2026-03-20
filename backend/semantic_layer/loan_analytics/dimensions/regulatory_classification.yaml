@@ -1,0 +1,40 @@
+# Regulatory Classification dimensions for Loan Analytics (IRAC / RBI)
+dimensions:
+  - name: dim_regulatory_classification_id
+    id: dim_loan_reg_pk
+    category: identity
+    data_type: bigint
+    cardinality: low
+    source_table: DIM_REGULATORY_CLASSIFICATION
+    source_column: dim_regulatory_classification_id
+    description: "Surrogate primary key for DIM_REGULATORY_CLASSIFICATION. Use this column for all JOINs to fact tables."
+    is_primary_key: true
+
+  - name: classification_name
+    id: dim_loan_reg_001
+    category: regulatory
+    data_type: string
+    cardinality: low
+    source_table: DIM_REGULATORY_CLASSIFICATION
+    source_column: classification_name
+    description: "RBI/IRAC asset classification (e.g., Standard, Sub-Standard, Doubtful, Loss)"
+    allowed_values: ["Standard", "Sub-Standard", "Doubtful-1", "Doubtful-2", "Doubtful-3", "Loss"]
+
+  - name: classification_stage
+    id: dim_loan_reg_002
+    category: regulatory
+    data_type: string
+    cardinality: low
+    source_table: DIM_REGULATORY_CLASSIFICATION
+    source_column: stage
+    description: "IFRS 9 / Ind AS stage classification"
+    allowed_values: ["Stage 1", "Stage 2", "Stage 3"]
+
+  - name: provisioning_percentage
+    id: dim_loan_reg_003
+    category: regulatory
+    data_type: decimal
+    cardinality: low
+    source_table: DIM_REGULATORY_CLASSIFICATION
+    source_column: provisioning_percentage
+    description: "Regulatory provisioning percentage for this classification"

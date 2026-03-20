@@ -1,0 +1,87 @@
+# ════════════════════════════════════════════════════════════════════════════
+# Access Control Rules — Loan Analytics Domain
+# Defines data access restrictions by user role.
+# Used by SemanticLayerService to inject mandatory WHERE clauses.
+# ════════════════════════════════════════════════════════════════════════════
+
+access_control:
+
+  roles:
+    - role: admin
+      description: Full access to all data, including PII and system tables
+      restrictions: []
+
+    - role: branch_manager
+      description: Access restricted to their own branch data
+      restrictions:
+        - type: row_filter
+          tables: [FACT_LOAN_APPLICATION, FACT_LOAN_DAILY_SNAPSHOT, FACT_DPD_HISTORY,
+                   FACT_PAYMENT_TRANSACTION, FACT_COLLECTION_CASE, FACT_PROVISIONING_SNAPSHOT]
+          condition: "dim_branch_id = @user_branch_id"
+          enforcement: mandatory
+          notes: "Branch managers can only see loans from their branch"
+
+    - role: collection_agent
+      description: Access restricted to assigned collection cases
+      restrictions:
+        - type: row_filter
+          tables: [FACT_COLLECTION_CASE, FACT_COLLECTION_ACTIVITY, FACT_PROMISE_TO_PAY,
+                   FACT_FIELD_VISIT]
+          condition: "dim_collector_id = @user_collector_id"
+          enforcement: mandatory
+        - type: column_mask
+          tables: [DIM_CUSTOMER]
+          columns: [customer_pan, customer_aadhaar, phone_number, email]
+          mask_with: "'***MASKED***'"
+          notes: "Collection agents cannot see full PII"
+
+    - role: analyst
+      description: Read-only access to aggregated data, no PII
+      restrictions:
+        - type: column_mask
+          tables: [DIM_CUSTOMER]
+          columns: [customer_pan, customer_aadhaar, phone_number, email, date_of_birth]
+          mask_with: "'***MASKED***'"
+        - type: min_aggregation
+          min_group_size: 5
+          notes: "Results must be aggregated with at least 5 records per group"
+
+    - role: auditor
+      description: Full read access including historical SCD2 data, no PII
+      restrictions:
+        - type: column_mask
+          tables: [DIM_CUSTOMER]
+          columns: [customer_pan, customer_aadhaar]
+          mask_with: "'***MASKED***'"
+        - type: read_only
+          enforcement: mandatory
+
+  # ── Sensitive Columns ──────────────────────────────────────────────────────
+  sensitive_columns:
+    pii:
+      - table: DIM_CUSTOMER
+        columns: [customer_pan, customer_aadhaar, phone_number, email, date_of_birth]
+        classification: PII
+        notes: "Personal Identifiable Information — mask for non-admin roles"
+
+    financial:
+      - table: FACT_PROVISIONING_SNAPSHOT
+        columns: [provision_amount, provision_percentage]
+        classification: CONFIDENTIAL
+        notes: "Provisioning data is regulatory sensitive"
+
+    internal:
+      - table: FACT_DATA_QUALITY_ISSUE
+        columns: [issue_description, source_system]
+        classification: INTERNAL
+        notes: "Data quality issues are for internal use only"
+
+  # ── Blocked Queries ────────────────────────────────────────────────────────
+  blocked_patterns:
+    - pattern: "DELETE|UPDATE|INSERT|DROP|ALTER|TRUNCATE|CREATE|EXEC|EXECUTE"
+      reason: "Only SELECT queries are permitted"
+      applies_to: all_roles
+
+    - pattern: "SELECT.*\\*.*FROM.*DIM_CUSTOMER"
+      reason: "SELECT * from customer table may expose PII — use explicit columns"
+      applies_to: [analyst, collection_agent]

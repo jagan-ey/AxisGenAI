@@ -1,0 +1,217 @@
+# Collections Metrics — Cases, Activities, PTP, Recovery, Field Visits
+
+# ── Collection Case Count ───────────────────────────────────────────────────
+name: collection_case_count
+id: metric_loan_014
+version: "1.0.0"
+category: collections
+
+definition: "Total number of active collection cases"
+formula: "COUNT(DISTINCT case_id)"
+
+data_type: integer
+unit: cases
+grain: case
+
+source_table: FACT_COLLECTION_CASE
+source_column: case_id
+
+dimensions:
+  - collector_name
+  - agency_name
+  - current_stage
+  - status
+  - branch_name
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - status
+  - current_stage
+
+certified: true
+owner: Collections Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "How many open collection cases are there?"
+  - "Show case count by agency"
+  - "What is the case distribution by stage?"
+
+---
+# ── Amount Collected ────────────────────────────────────────────────────────
+name: amount_collected
+id: metric_loan_015
+version: "1.0.0"
+category: collections
+
+definition: "Total amount collected through collection activities"
+formula: "SUM(amount_collected)"
+
+data_type: decimal
+unit: currency
+grain: activity
+
+source_table: FACT_COLLECTION_ACTIVITY
+source_column: amount_collected
+
+dimensions:
+  - collection_outcome
+  - activity_type
+  - collector_name
+  - snapshot_date
+
+allowed_filters:
+  - activity_date
+  - collection_outcome
+
+certified: true
+owner: Collections Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total amount collected this month?"
+  - "Show collection amount by outcome type"
+  - "Compare collector performance"
+
+---
+# ── Promise-to-Pay Count ────────────────────────────────────────────────────
+name: ptp_count
+id: metric_loan_016
+version: "1.0.0"
+category: collections
+
+definition: "Number of promise-to-pay commitments received"
+formula: "COUNT(fact_promise_to_pay_id)"
+
+data_type: integer
+unit: promises
+grain: promise
+
+source_table: FACT_PROMISE_TO_PAY
+source_column: fact_promise_to_pay_id
+
+dimensions:
+  - loan_account_id
+  - promise_date
+  - snapshot_date
+
+allowed_filters:
+  - activity_date
+  - promise_date
+
+certified: true
+owner: Collections Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "How many PTPs were received this week?"
+  - "What is the PTP conversion rate?"
+
+---
+# ── PTP Promised Amount ─────────────────────────────────────────────────────
+name: ptp_promised_amount
+id: metric_loan_017
+version: "1.0.0"
+category: collections
+
+definition: "Total amount promised through promise-to-pay commitments"
+formula: "SUM(promised_amount)"
+
+data_type: decimal
+unit: currency
+grain: promise
+
+source_table: FACT_PROMISE_TO_PAY
+source_column: promised_amount
+
+dimensions:
+  - loan_account_id
+  - snapshot_date
+
+allowed_filters:
+  - activity_date
+
+certified: true
+owner: Collections Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is total PTP promised amount this month?"
+
+---
+# ── Recovery Amount ─────────────────────────────────────────────────────────
+name: recovery_amount
+id: metric_loan_018
+version: "1.0.0"
+category: collections
+
+definition: "Total amount recovered from delinquent or written-off accounts"
+formula: "SUM(amount)"
+
+data_type: decimal
+unit: currency
+grain: transaction
+
+source_table: FACT_RECOVERY_TRANSACTION
+source_column: amount
+
+dimensions:
+  - loan_account_id
+  - method
+  - transaction_date
+  - snapshot_date
+
+allowed_filters:
+  - transaction_date
+  - method
+
+certified: true
+owner: Collections Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total recovery amount this quarter?"
+  - "Show recovery trends by method"
+
+---
+# ── Field Visit Count ───────────────────────────────────────────────────────
+name: field_visit_count
+id: metric_loan_019
+version: "1.0.0"
+category: collections
+
+definition: "Total number of field visits conducted"
+formula: "COUNT(fact_field_visit_id)"
+
+data_type: integer
+unit: visits
+grain: visit
+
+source_table: FACT_FIELD_VISIT
+source_column: fact_field_visit_id
+
+dimensions:
+  - collector_name
+  - outcome
+  - branch_name
+  - visit_date
+  - snapshot_date
+
+allowed_filters:
+  - visit_date
+  - outcome
+
+certified: true
+owner: Collections Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "How many field visits were done this month?"
+  - "Show field visit outcome distribution"

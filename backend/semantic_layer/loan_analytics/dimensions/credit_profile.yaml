@@ -1,0 +1,57 @@
+# Credit Profile dimensions for Loan Analytics
+dimensions:
+  - name: dim_customer_credit_profile_id
+    id: dim_loan_crp_pk
+    category: identity
+    data_type: bigint
+    cardinality: high
+    source_table: DIM_CUSTOMER_CREDIT_PROFILE
+    source_column: dim_customer_credit_profile_id
+    description: "Surrogate primary key for DIM_CUSTOMER_CREDIT_PROFILE. Use this column for all JOINs."
+    is_primary_key: true
+
+  - name: bureau_name
+    id: dim_loan_crp_001
+    category: credit
+    data_type: string
+    cardinality: low
+    source_table: DIM_CUSTOMER_CREDIT_PROFILE
+    source_column: bureau_name
+    description: "Credit bureau name (e.g., CIBIL, Experian, CRIF)"
+    allowed_values: ["CIBIL", "Experian", "CRIF", "Equifax"]
+
+  - name: bureau_score
+    id: dim_loan_crp_002
+    category: credit
+    data_type: integer
+    cardinality: high
+    source_table: DIM_CUSTOMER_CREDIT_PROFILE
+    source_column: bureau_score
+    description: "External credit bureau score (e.g., CIBIL score 300-900)"
+
+  - name: risk_grade
+    id: dim_loan_crp_003
+    category: credit
+    data_type: string
+    cardinality: low
+    source_table: DIM_CUSTOMER_CREDIT_PROFILE
+    source_column: risk_grade
+    description: "Internal risk grade assigned to the customer"
+
+  - name: income_band
+    id: dim_loan_crp_004
+    category: credit
+    data_type: string
+    cardinality: low
+    source_table: DIM_CUSTOMER_CREDIT_PROFILE
+    source_column: income_band
+    description: "Income classification band of the customer"
+
+  - name: exposure_band
+    id: dim_loan_crp_005
+    category: credit
+    data_type: string
+    cardinality: low
+    source_table: DIM_CUSTOMER_CREDIT_PROFILE
+    source_column: exposure_band
+    description: "Total exposure classification band"

@@ -120,7 +120,7 @@ class SQLAgentService:
                 # Try new API first (langchain >= 0.2): database_uri parameter
                 db_kwargs = {
                     "database_uri": self.db_url,
-                    "sample_rows_in_table_info": 3  # Include sample rows for better context
+                    "sample_rows_in_table_info": 0,  # No sample rows — prevents real data from leaking into LLM prompts
                 }
                 if allowed_tables:
                     db_kwargs["include_tables"] = allowed_tables
@@ -129,7 +129,7 @@ class SQLAgentService:
                 # Fallback to old API (langchain < 0.2): uri parameter
                 db_kwargs = {
                     "uri": self.db_url,
-                    "sample_rows_in_table_info": 3
+                    "sample_rows_in_table_info": 0,  # No sample rows — prevents real data from leaking into LLM prompts
                 }
                 if allowed_tables:
                     db_kwargs["include_tables"] = allowed_tables
@@ -161,21 +161,14 @@ class SQLAgentService:
             else:
                 _sql_agent_logger.info("✅ SQL Database initialized with access to all tables")
             
-            # Use Azure OpenAI - with better error handling
+            # Use LLM Factory with better error handling
             try:
-                self._llm = AzureChatOpenAI(
-                    azure_endpoint=settings.AZURE_ENDPOINT,
-                    api_key=settings.OPENAI_API_KEY,
-                    api_version=settings.AZURE_API_VERSION,
-                    deployment_name=settings.AZURE_DEPLOYMENT_NAME,
-                    temperature=settings.LLM_TEMPERATURE
-                )
+                from app.core.llm_factory import get_llm
+                self._llm = get_llm()
             except Exception as e:
+                _sql_agent_logger.error(f"Failed to initialize LLM: {e}")
                 raise Exception(
-                    f"Failed to initialize Azure OpenAI. Please check:\n"
-                    f"1. Azure endpoint: {settings.AZURE_ENDPOINT}\n"
-                    f"2. API key is set\n"
-                    f"3. Deployment name: {settings.AZURE_DEPLOYMENT_NAME}\n"
+                    f"Failed to initialize LLM ({settings.LLM_PROVIDER}). Please check configuration.\n"
                     f"Error: {str(e)}"
                 )
             

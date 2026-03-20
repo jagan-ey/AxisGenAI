@@ -37,17 +37,11 @@ class ConversationalAgent:
             return
         
         try:
-            # Initialize Azure OpenAI LLM for conversational responses
-            from langchain_openai import AzureChatOpenAI
+            # Initialize LLM for conversational responses using factory
+            from app.core.llm_factory import get_llm
             
-            self._llm = AzureChatOpenAI(
-                azure_endpoint=settings.AZURE_ENDPOINT,
-                api_key=settings.OPENAI_API_KEY,
-                api_version=settings.AZURE_API_VERSION,
-                deployment_name=settings.AZURE_DEPLOYMENT_NAME,
-                temperature=0.7  # Slightly higher for more natural conversation
-            )
-            _logger.info("✅ Conversational LLM initialized")
+            self._llm = get_llm(temperature=0.7)  # Slightly higher for more natural conversation
+            _logger.info(f"✅ Conversational LLM initialized (provider: {settings.LLM_PROVIDER})")
             
             # For schema-related questions, we need access to schema info
             # Use lightweight SQLAlchemy engine for direct queries (don't require SQLAgentService)
@@ -123,9 +117,14 @@ class ConversationalAgent:
         
         return False
     
-    def handle_query(self, question: str, previous_sql_query: Optional[str] = None) -> Dict[str, Any]:
+    async def handle_query(self, question: str, previous_sql_query: Optional[str] = None, conversation_history: Optional[str] = None) -> Dict[str, Any]:
         """
         Handle conversational query using LLM to generate natural response
+        
+        Args:
+            question: The user's question
+            previous_sql_query: The previous SQL query for context
+            conversation_history: Formatted conversation history string for context
         """
         self._ensure_initialized()
         
@@ -191,6 +190,12 @@ class ConversationalAgent:
         prior_sql_context = ""
         source_tables_context = ""
         freshness_context = ""
+        conversation_context = ""
+        
+        # Add conversation history for context
+        if conversation_history:
+            conversation_context = f"\n\nPrevious Conversation History:\n{conversation_history[:2000]}"
+        
         if previous_sql_query:
             prior_sql_context = f"\n\nPrevious SQL (for context):\n{previous_sql_query}"
             try:
@@ -216,6 +221,23 @@ class ConversationalAgent:
                 source_tables_context = ""
                 freshness_context = ""
 
+        # If the question is about data freshness/refresh but we have no previous SQL to derive tables
+        # from, run a global freshness check against all known fact tables.
+        if not freshness_context and self._is_freshness_question(question_lower):
+            freshness_context = self._get_global_freshness_context()
+            # If the DB-driven freshness check failed (engine unavailable or no FACT tables found),
+            # try a direct hard-coded query against the primary snapshot table as last resort.
+            if not freshness_context:
+                direct = self._get_direct_freshness_answer()
+                if direct:
+                    return {
+                        "success": True,
+                        "answer": direct,
+                        "sql_query": None,
+                        "is_conversational": True,
+                        "token_usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
+                    }
+
         user_prompt = self._prompt_loader.get_prompt(
             "conversational_agent",
             "user_prompt_template",
@@ -224,7 +246,8 @@ class ConversationalAgent:
             knowledge_context=knowledge_context,  # Add knowledge base context
             prior_sql_context=prior_sql_context,
             source_tables_context=source_tables_context,
-            freshness_context=freshness_context
+            freshness_context=freshness_context,
+            conversation_context=conversation_context  # Add conversation history context
         )
         
         try:
@@ -236,16 +259,20 @@ class ConversationalAgent:
                 HumanMessage(content=user_prompt)
             ]
             
-            response = self._llm.invoke(messages)
+            response = await self._llm.ainvoke(messages)
             answer = response.content if hasattr(response, 'content') else str(response)
             
-            _logger.info(f"✅ Conversational LLM response generated for: {question[:50]}")
+            # Extract token usage from response
+            token_usage = self._extract_token_usage(response)
+            
+            _logger.info(f"✅ Conversational LLM response generated for: {question[:50]} (tokens: {token_usage.get('total_tokens', 'N/A')})")
             
             return {
                 "success": True,
                 "answer": answer,
                 "sql_query": None,
-                "is_conversational": True
+                "is_conversational": True,
+                "token_usage": token_usage
             }
         except Exception as e:
             _logger.error(f"Error generating conversational response: {str(e)}")
@@ -254,8 +281,147 @@ class ConversationalAgent:
                 "success": True,
                 "answer": f"I understand you're asking: '{question}'. I'm designed to help you query your database using natural language. If you're looking for data, try asking questions like 'List customers by state' or 'How many accounts are active?'. You can also browse predefined queries from the sidebar for guaranteed accurate results!",
                 "sql_query": None,
-                "is_conversational": True
+                "is_conversational": True,
+                "token_usage": None
             }
+    
+    def _extract_token_usage(self, response) -> Dict[str, Any]:
+        """
+        Extract token usage information from LLM response.
+        
+        Args:
+            response: LLM response object
+            
+        Returns:
+            Dictionary with prompt_tokens, completion_tokens, total_tokens
+        """
+        try:
+            # Try to get token usage from response metadata
+            if hasattr(response, 'response_metadata'):
+                metadata = response.response_metadata
+                if 'token_usage' in metadata:
+                    usage = metadata['token_usage']
+                    return {
+                        "prompt_tokens": usage.get('prompt_tokens'),
+                        "completion_tokens": usage.get('completion_tokens'),
+                        "total_tokens": usage.get('total_tokens')
+                    }
+                # Azure OpenAI format
+                if 'usage' in metadata:
+                    usage = metadata['usage']
+                    return {
+                        "prompt_tokens": usage.get('prompt_tokens'),
+                        "completion_tokens": usage.get('completion_tokens'),
+                        "total_tokens": usage.get('total_tokens')
+                    }
+            
+            # Try usage_metadata (newer LangChain versions)
+            if hasattr(response, 'usage_metadata') and response.usage_metadata:
+                usage = response.usage_metadata
+                return {
+                    "prompt_tokens": usage.get('input_tokens') or usage.get('prompt_tokens'),
+                    "completion_tokens": usage.get('output_tokens') or usage.get('completion_tokens'),
+                    "total_tokens": usage.get('total_tokens')
+                }
+            
+            return {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+        except Exception as e:
+            _logger.debug(f"Could not extract token usage: {e}")
+            return {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+
+    def _get_direct_freshness_answer(self) -> Optional[str]:
+        """
+        Last-resort direct freshness check when the dynamic FACT-table scan fails.
+        Tries known primary fact/snapshot tables in priority order and returns a
+        pre-formatted plain-English answer without involving the LLM.
+        """
+        if not self._engine:
+            return None
+
+        # Priority-ordered list of (table, date_column) to try
+        candidates = [
+            ("FACT_LOAN_DAILY_SNAPSHOT", "snapshot_date"),
+            ("FACT_LOAN_DAILY_SNAPSHOT", "load_timestamp"),
+            ("FACT_LOAN_APPLICATION", "application_date"),
+            ("FACT_PROVISIONING_SNAPSHOT", "snapshot_date"),
+            ("FACT_DPD_HISTORY", "snapshot_date"),
+            ("FACT_PAYMENT_TRANSACTION", "transaction_date"),
+        ]
+
+        today = _dt.date.today()
+        lines = []
+        try:
+            with self._engine.connect() as conn:
+                for table, col in candidates:
+                    try:
+                        val = conn.execute(
+                            text(f"SELECT MAX([{col}]) FROM dbo.[{table}]")
+                        ).scalar()
+                        if val is not None:
+                            try:
+                                max_date = val.date() if hasattr(val, "date") else val
+                                lag = (today - max_date).days if isinstance(max_date, _dt.date) else "?"
+                            except Exception:
+                                lag = "?"
+                            lines.append(f"- **{table}**: last refreshed on **{val}** ({lag} days ago)")
+                    except Exception:
+                        continue
+        except Exception as e:
+            _logger.warning(f"Direct freshness answer failed: {e}")
+            return None
+
+        if not lines:
+            return None
+        return "Here is the data freshness status:\n" + "\n".join(lines)
+
+    def _is_freshness_question(self, question_lower: str) -> bool:
+        """Return True if the question is asking about data freshness / last refresh date."""
+        freshness_keywords = [
+            'refresh', 'refreshed', 'last updated', 'last update', 'data age',
+            'how old', 'how fresh', 'when was', 'stale', 'latest data',
+            'data date', 'as of', 'last loaded', 'data loaded', 'snapshot date',
+        ]
+        return any(kw in question_lower for kw in freshness_keywords)
+
+    def _get_global_freshness_context(self) -> str:
+        """
+        Query all FACT tables in the database for their most-recent date column value.
+        Used as fallback when no previous_sql_query is available to derive tables from.
+        Returns a formatted freshness context string.
+        """
+        if not self._engine:
+            return ""
+        try:
+            # Discover FACT tables (the ones that hold transactional / snapshot data)
+            fact_tables_q = text(
+                """
+                SELECT TABLE_NAME
+                FROM INFORMATION_SCHEMA.TABLES
+                WHERE TABLE_SCHEMA = 'dbo'
+                  AND TABLE_TYPE = 'BASE TABLE'
+                  AND TABLE_NAME LIKE 'FACT%'
+                ORDER BY TABLE_NAME
+                """
+            )
+            with self._engine.connect() as conn:
+                rows = conn.execute(fact_tables_q).fetchall()
+                fact_tables = [r[0] for r in rows]
+
+            if not fact_tables:
+                return ""
+
+            freshness = self._compute_freshness(fact_tables)
+            if not freshness:
+                return ""
+
+            lines = [
+                f"- {t}: max({meta.get('column')})={meta.get('max_value')} (lag_days={meta.get('lag_days')})"
+                for t, meta in freshness.items()
+            ]
+            return "\n\nGlobal data freshness (all fact tables in database):\n" + "\n".join(lines)
+        except Exception as e:
+            _logger.warning(f"Global freshness check failed: {e}")
+            return ""
 
     def _compute_freshness(self, tables: list) -> Dict[str, Dict[str, Any]]:
         """

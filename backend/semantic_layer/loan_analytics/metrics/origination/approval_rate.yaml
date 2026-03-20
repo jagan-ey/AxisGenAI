@@ -1,0 +1,35 @@
+# Metric: Approval Rate
+name: approval_rate
+id: metric_loan_002
+version: "1.0.0"
+category: origination
+
+definition: "Percentage of loan applications that were approved"
+formula: "COUNT(CASE WHEN application_status = 'APPROVED' THEN 1 END) * 1.0 / COUNT(*)"
+
+data_type: decimal
+unit: percentage
+grain: application
+
+# Source mapping
+source_table: FACT_LOAN_APPLICATION
+source_column: application_status
+
+dimensions:
+  - risk_segment
+  - branch_region
+  - product_category
+
+allowed_filters:
+  - application_date
+  - risk_segment
+
+# Governance
+certified: true
+owner: Risk Underwriting Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the approval rate for High risk customers?"
+  - "Show approval rate trends by region"

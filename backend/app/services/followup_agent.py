@@ -42,27 +42,22 @@ class FollowUpAgentService:
         if self._initialized:
             return
         try:
-            from langchain_openai import AzureChatOpenAI
+            from app.core.llm_factory import get_llm
 
-            self._llm = AzureChatOpenAI(
-                azure_endpoint=settings.AZURE_ENDPOINT,
-                api_key=settings.OPENAI_API_KEY,
-                api_version=settings.AZURE_API_VERSION,
-                deployment_name=settings.AZURE_DEPLOYMENT_NAME,
-                temperature=0.0,
-            )
+            self._llm = get_llm(temperature=0.0)
         except Exception as e:
             _logger.warning(f"FollowUpAgent LLM not available: {e}")
             self._llm = None
         self._initialized = True
 
-    def analyze(
+    async def analyze(
         self,
         *,
         db: Session,
         question: str,
         sql_query: str,
         today: Optional[_dt.date] = None,
+        semantic_context=None,
     ) -> Dict[str, Any]:
         """
         Returns:
@@ -135,11 +130,12 @@ class FollowUpAgentService:
             table_freshness=filtered_freshness,  # Use filtered freshness
             date_cols_used=date_cols_used,
             schema_context=schema_context,
+            semantic_context=semantic_context,  # Pass semantic layer context
             today=today,
         )
 
         from langchain_core.messages import SystemMessage, HumanMessage
-        resp = self._llm.invoke([SystemMessage(content=self._system_prompt()), HumanMessage(content=prompt)])
+        resp = await self._llm.ainvoke([SystemMessage(content=self._system_prompt()), HumanMessage(content=prompt)])
         txt = resp.content if hasattr(resp, "content") else str(resp)
 
         parsed = self._safe_json(txt)
@@ -170,6 +166,7 @@ class FollowUpAgentService:
         table_freshness: Dict[str, Dict[str, Any]],
         date_cols_used: List[str],
         schema_context: Dict[str, Any],
+        semantic_context=None,
         today: _dt.date,
     ) -> str:
         # Dynamically find date columns that match question keywords
@@ -204,6 +201,7 @@ class FollowUpAgentService:
             },
             "freshness_metadata": table_freshness,
             "today": str(today),
+            "semantic_layer_context": self._build_semantic_section(semantic_context),
             "analysis_guidance": (
                 "Analyze the user question and SQL query for ANY ambiguities, missing information, "
                 "or clarifications needed. Consider:\n"
@@ -219,6 +217,46 @@ class FollowUpAgentService:
             ),
         }
         return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def _build_semantic_section(self, semantic_context) -> Optional[str]:
+        """
+        Build a semantic layer context section from the resolved SemanticContext.
+        This ensures the FollowUp Agent is aware of correct column names, join paths,
+        validation rules, and metric definitions when analyzing the SQL for ambiguities.
+        """
+        if not semantic_context:
+            return None
+
+        try:
+            from app.core.config import settings
+
+            parts = []
+
+            # Universal rules (column naming, SCD2, date FK types, etc.)
+            universal_rules = getattr(semantic_context, 'universal_rules', '')
+            if universal_rules:
+                parts.append(universal_rules)
+
+            # Resolved context (metrics, joins, glossary, templates, validation rules)
+            resolved_context = semantic_context.to_prompt_section(
+                max_chars=getattr(settings, 'SEMANTIC_LAYER_MAX_CONTEXT_CHARS', 4000)
+            )
+            if resolved_context:
+                parts.append(resolved_context)
+
+            if parts:
+                full_section = "\n".join(parts)
+                _logger.info(
+                    f"FollowUpAgent: Injected semantic layer context ({len(full_section)} chars) "
+                    f"with {len(getattr(semantic_context, 'metrics', []))} metrics, "
+                    f"{len(getattr(semantic_context, 'joins', []))} joins"
+                )
+                return full_section
+
+            return None
+        except Exception as e:
+            _logger.warning(f"FollowUpAgent: Failed to build semantic layer section: {e}")
+            return None
 
     def _safe_json(self, txt: str) -> Any:
         try:

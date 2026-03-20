@@ -1,0 +1,34 @@
+# Metric: Approved Amount
+name: approved_amount
+id: metric_loan_006
+version: "1.0.0"
+category: origination
+
+definition: "Total approved amount for loan applications that were sanctioned"
+formula: "SUM(CASE WHEN application_status = 'APPROVED' THEN approved_amount ELSE 0 END)"
+
+data_type: decimal
+unit: currency
+grain: application
+
+source_table: FACT_LOAN_APPLICATION
+source_column: approved_amount
+
+dimensions:
+  - product_name
+  - branch_region
+  - channel_name
+  - risk_segment
+
+allowed_filters:
+  - application_date
+  - product_name
+
+certified: true
+owner: Loan Origination Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total approved amount this quarter?"
+  - "Show approved amount by product group"

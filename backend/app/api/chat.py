@@ -4,6 +4,7 @@ Chat API endpoints for Talk to Data functionality
 import logging
 import re
 import os
+import uuid
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -11,6 +12,8 @@ from typing import Optional
 from sqlalchemy.orm import Session
 from app.core.database import get_db, get_kb_db
 from app.core.config import settings
+from app.services.memory_service import get_memory_service, MemoryService
+from app.services.llm_cache import get_llm_cache
 
 # Setup dedicated logger for SQL validation debugging
 _log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'logs')
@@ -37,6 +40,14 @@ if settings.DEBUG:
 _logger = logging.getLogger(__name__)
 
 
+def _mask_sql_for_log(sql: str) -> str:
+    """Mask string literals in SQL before writing to logs (prevents PII leakage)."""
+    if not sql or not settings.DATA_MASKING_ENABLED:
+        return sql or ""
+    from app.services.data_masking_service import get_masking_service
+    return get_masking_service().mask_sql_literals(sql)
+
+
 def _get_biu_spoc_message() -> str:
     """Generate BIU SPOC contact message for column/field errors"""
     return (
@@ -51,6 +62,51 @@ def _get_biu_spoc_message() -> str:
     )
 
 
+# SQL keywords and short aliases to exclude from semantic mismatch column extraction
+_SQL_KEYWORDS = {
+    "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "CROSS",
+    "FULL", "ON", "AND", "OR", "NOT", "IN", "IS", "NULL", "AS", "BY", "GROUP",
+    "ORDER", "HAVING", "BETWEEN", "LIKE", "EXISTS", "CASE", "WHEN", "THEN", "ELSE",
+    "END", "DISTINCT", "TOP", "ASC", "DESC", "WITH", "UNION", "ALL", "SET",
+    "COUNT", "SUM", "AVG", "MIN", "MAX", "CAST", "CONVERT", "ISNULL", "COALESCE",
+    "OVER", "PARTITION", "ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD",
+    "ROWS", "RANGE", "UNBOUNDED", "PRECEDING", "FOLLOWING", "CURRENT", "ROW",
+    "INTO", "VALUES", "UPDATE", "DELETE", "INSERT", "CREATE", "ALTER", "DROP",
+    "TABLE", "INDEX", "VIEW", "TRIGGER", "FUNCTION", "PROCEDURE",
+    "BEGIN", "COMMIT", "ROLLBACK", "DECLARE", "EXEC", "EXECUTE",
+    "IF", "WHILE", "RETURN", "PRINT", "GO", "USE",
+    "DBO",  # schema prefix
+}
+
+
+def _extract_meaningful_sql_columns(sql: str) -> str:
+    """
+    Extract only meaningful table and column names from SQL, excluding SQL keywords,
+    string literals, numeric literals, and short aliases.
+    Returns a comma-separated string of unique identifiers.
+    """
+    import re
+    # Strip string literals (both single-quoted values like 'Kolkata Park Street')
+    sql_clean = re.sub(r"'[^']*'", "", sql)
+    # Strip numeric literals
+    sql_clean = re.sub(r"\b\d+\.?\d*\b", "", sql_clean)
+
+    token_pattern = r'\b([A-Z_][A-Z0-9_]*)\b'
+    tokens = re.findall(token_pattern, sql_clean.upper())
+
+    meaningful = set()
+    for token in tokens:
+        # Skip SQL keywords
+        if token in _SQL_KEYWORDS:
+            continue
+        # Skip very short tokens (1-2 chars are almost always aliases like LA, B, P)
+        if len(token) <= 2:
+            continue
+        meaningful.add(token)
+
+    return ', '.join(sorted(meaningful))
+
+
 def _check_semantic_mismatch(original_question: str, corrected_sql: str) -> bool:
     """
     Use LLM to check if the corrected SQL uses columns that don't semantically match the user's question.
@@ -59,27 +115,17 @@ def _check_semantic_mismatch(original_question: str, corrected_sql: str) -> bool
     This is generic and works for any domain - uses LLM to understand semantic meaning.
     """
     try:
-        from langchain_openai import AzureChatOpenAI
+        from app.core.llm_factory import get_llm
         from langchain_core.messages import HumanMessage, SystemMessage
-        import re
         
-        # Extract column names from corrected SQL
-        sql_upper = corrected_sql.upper()
-        column_pattern = r'\b([A-Z_][A-Z0-9_]*)\b'
-        sql_columns = re.findall(column_pattern, sql_upper)
-        sql_columns_str = ', '.join(set(sql_columns))  # Remove duplicates
+        # Extract only meaningful column/table names (no SQL keywords, no aliases, no literals)
+        sql_columns_str = _extract_meaningful_sql_columns(corrected_sql)
         
         if not sql_columns_str:
             return False
         
-        # Initialize LLM (lazy, only when needed)
-        llm = AzureChatOpenAI(
-            azure_endpoint=settings.AZURE_ENDPOINT,
-            api_key=settings.OPENAI_API_KEY,
-            api_version=settings.AZURE_API_VERSION,
-            deployment_name=settings.AZURE_DEPLOYMENT_NAME,
-            temperature=0.0,
-        )
+        # Initialize LLM using factory
+        llm = get_llm(temperature=0.0)
         
         from app.services.prompt_loader import get_prompt_loader
         prompt_loader = get_prompt_loader()
@@ -105,6 +151,8 @@ def _check_semantic_mismatch(original_question: str, corrected_sql: str) -> bool
         
         if is_mismatch:
             _logger.warning(f"⚠️ Semantic mismatch detected by LLM: Question asks for '{original_question}' but SQL uses columns: {sql_columns_str}")
+        else:
+            _logger.info(f"✅ Semantic check passed. Columns: {sql_columns_str}")
         
         return is_mismatch
         
@@ -210,6 +258,91 @@ from app.services.sql_validator_agent import SQLValidatorAgent
 from app.services.insight_agent import InsightAgent
 from app.core.config import settings
 
+
+def _apply_followup_to_sql(sql: str, followup_answers: dict) -> str:
+    """
+    Apply follow-up clarifications directly to an already-generated SQL query.
+
+    Handles the common follow-up types:
+      * date_selection  – swap a date column in the SQL for the user's chosen column.
+      * confirmation    – "yes" means execute as-is, "no" already handled upstream.
+      * choice / text   – attempt column-name swap or WHERE-value injection.
+
+    Returns the (possibly modified) SQL string.
+    """
+    if not followup_answers or not sql:
+        return sql
+
+    adjusted = sql
+    for question_text, answer in followup_answers.items():
+        answer_str = str(answer).strip()
+        q_lower = question_text.lower()
+
+        # ── Confirmation (freshness, proceed?) ─────────────────────────
+        # "yes" → execute as-is; "no" is caught earlier.
+        if answer_str.lower() in ("yes", "proceed"):
+            continue
+
+        # ── Date column selection ──────────────────────────────────────
+        # The answer is a column name like "OPENING_DATE" or "snapshot_date".
+        # Try to find the date column currently used in the SQL and replace it.
+        if "date" in q_lower or "column" in q_lower:
+            # Extract plausible current date columns from the SQL
+            # Look for common date-filter patterns:  alias.col {=|>=|<=|>|<|BETWEEN} ...
+            date_pattern = re.compile(
+                r"""
+                (\b\w+\.)?              # optional table alias
+                (\w+(?:_date|_dt|_timestamp|date)\w*)  # date-looking column name
+                \s*(?:[><=!]+|BETWEEN|IN)\s*
+                """,
+                re.IGNORECASE | re.VERBOSE,
+            )
+            matches = list(date_pattern.finditer(adjusted))
+            if matches:
+                # Replace first date-column match with the user's chosen column
+                m = matches[0]
+                old_col = m.group(2)
+                if old_col.lower() != answer_str.lower():
+                    # Preserve alias prefix if present
+                    prefix = m.group(1) or ""
+                    adjusted = adjusted.replace(
+                        f"{prefix}{old_col}", f"{prefix}{answer_str}", 1
+                    )
+                    _logger.info(
+                        f"[FOLLOWUP] Swapped date column: {old_col} → {answer_str}"
+                    )
+            else:
+                # Fallback: look for exact column name occurrences (case-insensitive) after FROM/WHERE/JOIN
+                # and try to replace date-like column names
+                date_cols_in_sql = re.findall(
+                    r'\b(\w*(?:date|_dt|timestamp)\w*)\b', adjusted, re.IGNORECASE
+                )
+                if date_cols_in_sql:
+                    old_col = date_cols_in_sql[0]
+                    if old_col.lower() != answer_str.lower():
+                        adjusted = re.sub(
+                            r'\b' + re.escape(old_col) + r'\b',
+                            answer_str,
+                            adjusted,
+                            count=0,  # replace all occurrences of this column
+                            flags=re.IGNORECASE,
+                        )
+                        _logger.info(
+                            f"[FOLLOWUP] Swapped date column (fallback): {old_col} → {answer_str}"
+                        )
+            continue
+
+        # ── Generic choice / text: best-effort value injection ──────────
+        # If the answer looks like a column name (no spaces, alphanumeric+underscore),
+        # try column swap.  Otherwise it may be a filter value — not modifying SQL for
+        # free-text since that risks injection; let the normal pipeline handle that.
+        if re.match(r'^[A-Za-z_]\w*$', answer_str):
+            _logger.debug(f"[FOLLOWUP] Non-date answer '{answer_str}' — no SQL modification (safe pass-through)")
+        else:
+            _logger.debug(f"[FOLLOWUP] Skipping free-text answer for safety: {answer_str[:50]}")
+
+    return adjusted
+
 router = APIRouter()
 
 # SQL Agent singleton (lazy initialization)
@@ -279,6 +412,15 @@ class ChatRequest(BaseModel):
     followup_answers: Optional[dict] = None  # Follow-up answers from UI (if any)
     skip_followups: bool = False  # If true, do not ask follow-ups again
     mode: Optional[str] = "report"  # "conversation" or "report"
+    session_id: Optional[str] = None  # Session ID for conversation memory
+    user_id: Optional[str] = None  # User ID for tracking
+
+
+class TokenUsage(BaseModel):
+    """Token usage information for a response"""
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
 
 
 class ChatResponse(BaseModel):
@@ -297,12 +439,14 @@ class ChatResponse(BaseModel):
     followup_questions: Optional[list] = None
     followup_analysis: Optional[str] = None
     insights: Optional[dict] = None  # Visualization recommendations and business insights
+    token_usage: Optional[TokenUsage] = None  # Token usage for this response
+    session_id: Optional[str] = None  # Session ID for conversation tracking
 
 
 @router.post("/query", response_model=ChatResponse)
 async def chat_query(
     request: ChatRequest, 
-    db: Session = Depends(get_db),  # Main DB for predefined queries lookup
+    db: Session = Depends(get_db),  # Main DB for predefined queries lookup and memory
     kb_db: Session = Depends(get_kb_db)  # KB DB for SQL execution on dimension tables
 ):
     """
@@ -315,6 +459,26 @@ async def chat_query(
         mode = (request.mode or "report").lower()
         if mode not in ("conversation", "report"):
             mode = "report"
+        
+        # Initialize memory service and generate session_id if not provided
+        # memory_service = get_memory_service(db)
+        session_id = request.session_id or str(uuid.uuid4())
+        user_id = request.user_id
+        
+        # Get conversation history for context
+        # memory_context = memory_service.get_context_for_agents(session_id)
+        conversation_history = "" # memory_context.get("formatted_history", "")
+        
+        # Use last SQL from memory if not provided in request
+        previous_sql_query = request.previous_sql_query # or memory_context.get("last_sql_query")
+        
+        # Store user message in memory
+        # memory_service.store_message(
+        #     session_id=session_id,
+        #     role="user",
+        #     content=request.question,
+        #     user_id=user_id
+        # )
 
         # If user is responding to follow-up questions, treat this as a confirmed report/data query.
         if request.followup_answers:
@@ -333,44 +497,127 @@ async def chat_query(
                         route_reason="user_cancelled",
                     )
 
-            # Append follow-up answers to the question so SQLMaker can incorporate them.
-            followup_suffix = " Follow-up answers: " + str(request.followup_answers)
+            # Keep the original question UNCHANGED — follow-up answers are injected directly into
+            # SQLMaker as a separate structured parameter (see generate_sql(followup_answers=...)).
+            # Mutating the question text here corrupts routing, SQL reuse decisions, and caching.
             if hasattr(request, "model_copy"):
-                request = request.model_copy(update={"question": request.question + followup_suffix, "skip_followups": True})
+                request = request.model_copy(update={"skip_followups": True})
             else:
-                request = request.copy(update={"question": request.question + followup_suffix, "skip_followups": True})
+                request = request.copy(update={"skip_followups": True})
 
-        # If user forces conversation mode, bypass SQL flows entirely
+        # In conversation mode, use the orchestrator to decide the correct route.
+        # Meta/schema/freshness questions → conversational agent (rich context, no SQL).
+        # Data/filter/compute questions   → SQL pipeline (actually run the query).
+        _conversation_decision = None  # Stores pre-decided route when falling through to SQL pipeline
         if mode == "conversation":
             orchestrator = _get_orchestrator(db_url)
-            result = orchestrator.conversational.handle_query(
-                request.question,
-                previous_sql_query=request.previous_sql_query,
+            conv_decision = await orchestrator.decide(
+                db=db,
+                question=request.question,
+                query_key=None,
+                use_predefined=False,
+                previous_sql_query=previous_sql_query,
+                conversation_history=conversation_history,
             )
-            return ChatResponse(
-                answer=result.get("answer", "I'm here to help you with conversational questions."),
-                sql_query=None,
-                data=[],
-                row_count=0,
-                is_predefined=False,
-                success=True,
-                is_conversational=True,
-                agent_used="conversational",
-                route_reason="forced_conversation_mode",
-            )
+            if conv_decision.get("route") != "report_sql":
+                # Meta/schema/freshness question → answer from rich context without running SQL
+                result = await orchestrator.conversational.handle_query(
+                    request.question,
+                    previous_sql_query=previous_sql_query,
+                    conversation_history=conversation_history,
+                )
+                answer = result.get("answer", "I'm here to help you with conversational questions.")
+                token_usage = result.get("token_usage", {})
+                return ChatResponse(
+                    answer=answer,
+                    sql_query=None,
+                    data=[],
+                    row_count=0,
+                    is_predefined=False,
+                    success=True,
+                    is_conversational=True,
+                    agent_used="conversational",
+                    route_reason=conv_decision.get("reason", "conversation_mode"),
+                    token_usage=TokenUsage(**token_usage) if token_usage else None,
+                    session_id=session_id,
+                )
+            # Data question in conversation mode → run SQL pipeline without follow-up interruptions
+            _conversation_decision = conv_decision
+            if hasattr(request, "model_copy"):
+                request = request.model_copy(update={"skip_followups": True, "use_predefined": False})
+            else:
+                request = request.copy(update={"skip_followups": True, "use_predefined": False})
+            _logger.info(f"Conversation mode routed to SQL pipeline: {conv_decision.get('reason')}")
 
         # Orchestrator decides route: predefined vs report_sql vs conversational (only for report mode)
         orchestrator = _get_orchestrator(db_url)
-        decision = orchestrator.decide(
-            db=db,
-            question=request.question,
-            query_key=request.query_key,
-            use_predefined=request.use_predefined,
-            previous_sql_query=request.previous_sql_query,
-        )
+        _cache = get_llm_cache()
 
-        # In report mode, if router thinks it's conversational, ask user to switch modes
+        # Check routing cache first (skip LLM call for repeated questions)
+        # _conversation_decision is already set when falling through from conversation mode SQL path
+        if _conversation_decision is not None:
+            decision = _conversation_decision
+        else:
+            _cached_route = _cache.get_route(request.question)
+            if _cached_route and not request.query_key:
+                decision = dict(_cached_route)  # shallow copy
+                _logger.info(f"Using cached route: {decision.get('route')}")
+                # Re-resolve semantic context (lightweight, no LLM call)
+                try:
+                    from app.services.orchestrator_agent import get_semantic_layer_service
+                    sls = get_semantic_layer_service()
+                    if sls and settings.SEMANTIC_LAYER_ENABLED:
+                        sc = sls.resolve_query(request.question)
+                        decision["semantic_context"] = sc
+                except Exception:
+                    pass
+            else:
+                decision = await orchestrator.decide(
+                    db=db,
+                    question=request.question,
+                    query_key=request.query_key,
+                    use_predefined=request.use_predefined,
+                    previous_sql_query=previous_sql_query,
+                    conversation_history=conversation_history,
+                )
+                # Cache the routing decision for next time
+                _cache.put_route(request.question, decision)
+
+        # In report mode, if router thinks it's conversational:
+        # - Meta/freshness/schema questions → answer via conversational agent (don't block)
+        # - Pure chat (greetings, capability questions) → suggest switching mode
         if decision.get("route") == "conversational" and mode == "report":
+            _META_KEYWORDS = {
+                'refresh', 'refreshed', 'fresh', 'stale', 'last updated', 'when was',
+                'from which table', 'which table', 'what table', 'what sql', 'what query',
+                'source table', 'schema', 'what does', 'data age', 'as of', 'snapshot',
+                'last loaded', 'how old', 'how fresh', 'data date', 'loaded', 'explain',
+            }
+            _q_low = request.question.lower()
+            _is_meta = any(kw in _q_low for kw in _META_KEYWORDS)
+            if _is_meta:
+                # Answer meta/freshness questions directly even in report mode
+                result = await orchestrator.conversational.handle_query(
+                    request.question,
+                    previous_sql_query=previous_sql_query,
+                    conversation_history=conversation_history,
+                )
+                answer = result.get("answer", "")
+                token_usage = result.get("token_usage", {})
+                return ChatResponse(
+                    answer=answer,
+                    sql_query=None,
+                    data=[],
+                    row_count=0,
+                    is_predefined=False,
+                    success=True,
+                    is_conversational=True,
+                    agent_used="conversational",
+                    route_reason=decision.get("reason"),
+                    token_usage=TokenUsage(**token_usage) if token_usage else None,
+                    session_id=session_id,
+                )
+            # Pure chat question in report mode → suggest switching
             return ChatResponse(
                 answer="This looks like a conversational question. Please switch to Conversation mode for chat-style help. Report mode only generates SQL reports.",
                 sql_query=None,
@@ -412,20 +659,33 @@ async def chat_query(
                 
                 # Generate insights for predefined queries (only in report mode)
                 insights = None
-                if mode == "report" and len(data) > settings.INSIGHT_MIN_ROWS:
+                if settings.INSIGHT_ENABLED and mode == "report" and len(data) > settings.INSIGHT_MIN_ROWS:
                     try:
                         _logger.info(f"Generating insights for predefined query with {len(data)} rows...")
                         insight_agent = _get_insight_agent()
-                        insights = insight_agent.analyze(
+                        insights = await insight_agent.analyze(
                             data=data,
                             sql_query=predefined["sql"].strip(),
                             question=request.question,
-                            schema_info=None
+                            schema_info=None,
+                            db=kb_db,
                         )
                         _logger.info(f"Insights generated successfully for predefined query")
                     except Exception as e:
                         _logger.error(f"Failed to generate insights for predefined query: {str(e)}")
                         insights = None
+                
+                # Store assistant response in memory (predefined queries don't have LLM token usage)
+                # memory_service.store_message(
+                #     session_id=session_id,
+                #     role="assistant",
+                #     content=answer,
+                #     user_id=user_id,
+                #     sql_query=predefined["sql"].strip(),
+                #     row_count=row_count,
+                #     agent_used="predefined",
+                #     is_conversational=False
+                # )
                 
                 return ChatResponse(
                     answer=answer,
@@ -438,6 +698,7 @@ async def chat_query(
                     agent_used="predefined",
                     route_reason="matched_predefined",
                     insights=insights,
+                    session_id=session_id,
                 )
             except Exception as e:
                 return ChatResponse(
@@ -455,12 +716,29 @@ async def chat_query(
 
         # 2) Conversational (no SQL)
         if decision.get("route") == "conversational":
-            result = orchestrator.conversational.handle_query(
+            result = await orchestrator.conversational.handle_query(
                 request.question,
-                previous_sql_query=request.previous_sql_query,
+                previous_sql_query=previous_sql_query,
+                conversation_history=conversation_history,
             )
+            answer = result.get("answer", "I'm here to help you query your data!")
+            token_usage = result.get("token_usage", {})
+            
+            # Store assistant response in memory with token usage
+            # memory_service.store_message(
+            #     session_id=session_id,
+            #     role="assistant",
+            #     content=answer,
+            #     user_id=user_id,
+            #     agent_used="conversational",
+            #     is_conversational=True,
+            #     prompt_tokens=token_usage.get("prompt_tokens") if token_usage else None,
+            #     completion_tokens=token_usage.get("completion_tokens") if token_usage else None,
+            #     total_tokens=token_usage.get("total_tokens") if token_usage else None
+            # )
+            
             return ChatResponse(
-                answer=result.get("answer", "I'm here to help you query your data!"),
+                answer=answer,
                 sql_query=None,
                 data=[],
                 row_count=0,
@@ -469,6 +747,8 @@ async def chat_query(
                 is_conversational=True,
                 agent_used="conversational",
                 route_reason=decision.get("reason"),
+                token_usage=TokenUsage(**token_usage) if token_usage else None,
+                session_id=session_id,
             )
 
         # 3) Report/Data query -> SQLMaker (LLM generates SQL) + execute
@@ -478,30 +758,65 @@ async def chat_query(
         
         sql_agent = get_sql_agent()
         sql_query = None
+        token_usage = {}  # Track token usage across agents
 
-        # Try SQLMaker first
-        _validator_logger.info("📝 Step 1: Calling SQLMaker Agent...")
-        sql_maker = _get_sql_maker(db_url)
-        maker_res = sql_maker.generate_sql(
-            request.question,
-            previous_sql_query=request.previous_sql_query  # Pass previous SQL query
-        )
-        used_agent = "sqlmaker"
-        if maker_res.get("success"):
-            sql_query = maker_res.get("sql_query")
-            _validator_logger.info(f"✅ SQLMaker generated SQL (attempt {maker_res.get('attempt', 1)}):")
-            _validator_logger.info(f"SQL: {sql_query}")
-            if maker_res.get("attempt") == 2:
-                used_agent = "sqlmaker_repair"
+        # ── Fast path: follow-up answers + existing SQL ──────────────────
+        # When the user answered follow-up questions, the SQL was ALREADY generated
+        # before the follow-up was triggered.  Apply clarifications directly to that
+        # SQL and skip the full SQLMaker pipeline (which would re-generate from scratch
+        # and produce a completely different query).
+        if request.followup_answers and previous_sql_query and previous_sql_query.strip():
+            adjusted_sql = _apply_followup_to_sql(previous_sql_query, request.followup_answers)
+            _validator_logger.info(
+                f"[FOLLOWUP FAST-PATH] Applied {len(request.followup_answers)} clarification(s) to existing SQL"
+            )
+            _validator_logger.info(f"  Original: {_mask_sql_for_log(previous_sql_query[:200])}")
+            _validator_logger.info(f"  Adjusted: {_mask_sql_for_log(adjusted_sql[:200])}")
+            sql_query = adjusted_sql
+            used_agent = "followup_direct"
         else:
-            _validator_logger.warning(f"❌ SQLMaker failed: {maker_res.get('error', 'Unknown error')}")
-            # Fallback to existing multi-agent system for robustness
-            multi_agent = _get_multi_agent(db_url)
-            fallback_res = multi_agent.execute_query(request.question)
-            sql_query = fallback_res.get("sql_query")
-            used_agent = "multi_agent"
-            if sql_query:
-                _validator_logger.info(f"✅ Multi-agent fallback generated SQL: {sql_query}")
+            # ── Normal path: generate SQL via SQLMaker ──────────────────────
+            # Try SQL cache first — skip LLM entirely for repeated questions.
+            _semantic_ctx = decision.get("semantic_context")
+            _sem_str = _semantic_ctx.to_prompt_section(max_chars=500) if _semantic_ctx and hasattr(_semantic_ctx, 'to_prompt_section') else ""
+            _cached_sql = _cache.get_sql(request.question, _sem_str)
+
+            if _cached_sql:
+                sql_query = _cached_sql
+                used_agent = "sqlmaker_cached"
+                token_usage = {}
+                _validator_logger.info(f"[CACHE HIT] Reusing cached SQL: {sql_query[:120]}…")
+            else:
+                # Try SQLMaker first
+                _validator_logger.info("📝 Step 1: Calling SQLMaker Agent...")
+                sql_maker = _get_sql_maker(db_url)
+                maker_res = await sql_maker.generate_sql(
+                    request.question,
+                    previous_sql_query=previous_sql_query,  # Pass previous SQL query from memory
+                    conversation_history=conversation_history,  # Pass conversation history
+                    semantic_context=decision.get("semantic_context"),  # Pass Tier 2 semantic layer context
+                    followup_answers=request.followup_answers or None,  # Pass clarifications for direct injection
+                )
+                used_agent = "sqlmaker"
+                token_usage = maker_res.get("token_usage", {})
+
+                if maker_res.get("success"):
+                    sql_query = maker_res.get("sql_query")
+                    _validator_logger.info(f"✅ SQLMaker generated SQL (attempt {maker_res.get('attempt', 1)}):")
+                    _validator_logger.info(f"SQL: {_mask_sql_for_log(sql_query)}")
+                    if maker_res.get("attempt") == 2:
+                        used_agent = "sqlmaker_repair"
+                    # Cache the successful SQL for future identical questions
+                    _cache.put_sql(request.question, sql_query, _sem_str)
+                else:
+                    _validator_logger.warning(f"❌ SQLMaker failed: {maker_res.get('error', 'Unknown error')}")
+                    # Fallback to existing multi-agent system for robustness
+                    multi_agent = _get_multi_agent(db_url)
+                    fallback_res = multi_agent.execute_query(request.question)
+                    sql_query = fallback_res.get("sql_query")
+                    used_agent = "multi_agent"
+                    if sql_query:
+                        _validator_logger.info(f"✅ Multi-agent fallback generated SQL: {_mask_sql_for_log(sql_query)}")
 
         if not sql_query:
             _validator_logger.error("❌ No SQL query generated by any agent")
@@ -516,10 +831,11 @@ async def chat_query(
                 is_conversational=True,
                 agent_used=used_agent,
                 route_reason="report_mode_no_sql_generated",
+                session_id=session_id,
             )
 
         cleaned_sql = sql_agent._clean_sql_string(sql_query) if hasattr(sql_agent, "_clean_sql_string") else sql_query
-        _validator_logger.info(f"📝 Step 2: Cleaned SQL: {cleaned_sql}")
+        _validator_logger.info(f"📝 Step 2: Cleaned SQL: {_mask_sql_for_log(cleaned_sql)}")
         
         if not sql_agent.validate_sql(cleaned_sql):
             _validator_logger.error("❌ SQL validation failed - unsafe operations detected")
@@ -545,7 +861,13 @@ async def chat_query(
             _validator_logger.info("📝 Step 3: Checking FollowUp Agent...")
             followup_agent = _get_followup_agent()
             # Use KB DB for followup analysis (dimension tables are in KB DB)
-            followup = followup_agent.analyze(db=kb_db, question=request.question, sql_query=cleaned_sql)
+            # Pass semantic context so FollowUp Agent is aware of correct column names, joins, and rules
+            followup = await followup_agent.analyze(
+                db=kb_db,
+                question=request.question,
+                sql_query=cleaned_sql,
+                semantic_context=decision.get("semantic_context"),
+            )
             if followup.get("needs_followup"):
                 _validator_logger.info("⚠️ FollowUp Agent requested clarification - returning early")
                 return ChatResponse(
@@ -613,25 +935,50 @@ async def chat_query(
             else:
                 answer_text = f"Found {row_count} record(s)."
 
-            # Generate insights if row count exceeds threshold (only in report mode)
+            # Generate insights if enabled and row count exceeds threshold (only in report mode)
             insights = None
-            if mode == "report" and len(data) > settings.INSIGHT_MIN_ROWS:
-                try:
-                    _logger.info(f"Generating insights for {len(data)} rows...")
-                    insight_agent = _get_insight_agent()
-                    insights = insight_agent.analyze(
-                        data=data,
-                        sql_query=cleaned_sql,
-                        question=request.question,
-                        schema_info=None
-                    )
-                    _logger.info(f"Insights generated successfully")
-                except Exception as e:
-                    _logger.error(f"Failed to generate insights: {str(e)}")
-                    insights = None
+            if settings.INSIGHT_ENABLED and mode == "report" and len(data) > settings.INSIGHT_MIN_ROWS:
+                # Check insight cache first
+                _cached_insight = _cache.get_insight(cleaned_sql, row_count)
+                if _cached_insight:
+                    insights = _cached_insight
+                    _logger.info(f"[CACHE HIT] Using cached insights for SQL")
+                else:
+                    try:
+                        _logger.info(f"Generating insights for {len(data)} rows...")
+                        insight_agent = _get_insight_agent()
+                        insights = await insight_agent.analyze(
+                            data=data,
+                            sql_query=cleaned_sql,
+                            question=request.question,
+                            schema_info=None,
+                            db=kb_db,
+                        )
+                        _logger.info(f"Insights generated successfully")
+                        # Cache insights for future identical queries
+                        if insights:
+                            _cache.put_insight(cleaned_sql, row_count, insights)
+                    except Exception as e:
+                        _logger.error(f"Failed to generate insights: {str(e)}")
+                        insights = None
             else:
-                _logger.debug(f"Skipping insight generation: mode={mode}, row_count={row_count}, threshold={settings.INSIGHT_MIN_ROWS}")
+                _logger.debug(f"Skipping insight generation: enabled={settings.INSIGHT_ENABLED}, mode={mode}, row_count={row_count}, threshold={settings.INSIGHT_MIN_ROWS}")
 
+            # Store assistant response in memory with token usage
+            # memory_service.store_message(
+            #     session_id=session_id,
+            #     role="assistant",
+            #     content=answer_text,
+            #     user_id=user_id,
+            #     sql_query=cleaned_sql,
+            #     row_count=row_count,
+            #     agent_used=used_agent,
+            #     is_conversational=False,
+            #     prompt_tokens=token_usage.get("prompt_tokens") if token_usage else None,
+            #     completion_tokens=token_usage.get("completion_tokens") if token_usage else None,
+            #     total_tokens=token_usage.get("total_tokens") if token_usage else None
+            # )
+            
             return ChatResponse(
                 answer=answer_text,
                 sql_query=cleaned_sql,
@@ -642,6 +989,8 @@ async def chat_query(
                 agent_used=used_agent,
                 route_reason=decision.get("reason"),
                 insights=insights,
+                token_usage=TokenUsage(**token_usage) if token_usage else None,
+                session_id=session_id,
             )
         except Exception as e:
             error_str = str(e)
@@ -713,11 +1062,11 @@ async def chat_query(
                     
                     # Try to correct the SQL
                     _validator_logger.info(f"📝 Calling validator.validate_and_correct()...")
-                    _validator_logger.info(f"  - Original SQL: {cleaned_sql}")
+                    _validator_logger.info(f"  - Original SQL: {_mask_sql_for_log(cleaned_sql)}")
                     _validator_logger.info(f"  - Original Question: {request.question}")
                     _validator_logger.info(f"  - Error Message: {error_str[:500]}")
                     
-                    correction_result = validator.validate_and_correct(
+                    correction_result = await validator.validate_and_correct(
                         sql_query=cleaned_sql,
                         original_question=request.question,
                         schema_info=schema_info,
@@ -733,7 +1082,7 @@ async def chat_query(
                     if correction_result.get("corrected_sql"):
                         corrected_sql = correction_result["corrected_sql"]
                         _validator_logger.info(f"✅ Validator provided corrected SQL:")
-                        _validator_logger.info(f"SQL: {corrected_sql}")
+                        _validator_logger.info(f"SQL: {_mask_sql_for_log(corrected_sql)}")
                         
                         # Check for semantic mismatch - if corrected SQL doesn't match user's intent
                         _validator_logger.info("📝 Checking for semantic mismatch between question and corrected SQL...")
@@ -772,16 +1121,32 @@ async def chat_query(
                                         try:
                                             _logger.info(f"Generating insights for validator-corrected query with {len(data)} rows...")
                                             insight_agent = _get_insight_agent()
-                                            insights = insight_agent.analyze(
+                                            insights = await insight_agent.analyze(
                                                 data=data,
                                                 sql_query=corrected_sql,
                                                 question=request.question,
-                                                schema_info=None
+                                                schema_info=None,
+                                                db=kb_db,
                                             )
                                             _logger.info(f"Insights generated successfully for validator-corrected query")
                                         except Exception as e:
                                             _logger.error(f"Failed to generate insights for validator-corrected query: {str(e)}")
                                             insights = None
+                                    
+                                    # Store assistant response in memory for validator-corrected query
+                                    # memory_service.store_message(
+                                    #     session_id=session_id,
+                                    #     role="assistant",
+                                    #     content=answer_text,
+                                    #     user_id=user_id,
+                                    #     sql_query=corrected_sql,
+                                    #     row_count=row_count,
+                                    #     agent_used=f"{used_agent}_validator_corrected",
+                                    #     is_conversational=False,
+                                    #     prompt_tokens=token_usage.get("prompt_tokens") if token_usage else None,
+                                    #     completion_tokens=token_usage.get("completion_tokens") if token_usage else None,
+                                    #     total_tokens=token_usage.get("total_tokens") if token_usage else None
+                                    # )
                                     
                                     return ChatResponse(
                                         answer=answer_text,
@@ -793,6 +1158,8 @@ async def chat_query(
                                         agent_used=f"{used_agent}_validator_corrected",
                                         route_reason=decision.get("reason"),
                                         insights=insights,
+                                        token_usage=TokenUsage(**token_usage) if token_usage else None,
+                                        session_id=session_id,
                                     )
                                 except Exception as retry_error:
                                     _validator_logger.error(f"❌ Corrected SQL execution also failed: {retry_error}")
@@ -860,47 +1227,34 @@ async def get_schema():
 
 @router.get("/test-llm")
 async def test_llm():
-    """Test Azure OpenAI connection"""
+    """Test LLM connection"""
     try:
-        from langchain_openai import AzureChatOpenAI
+        from app.core.llm_factory import get_llm
         from app.core.config import settings
         
-        llm = AzureChatOpenAI(
-            azure_endpoint=settings.AZURE_ENDPOINT,
-            api_key=settings.OPENAI_API_KEY,
-            api_version=settings.AZURE_API_VERSION,
-            deployment_name=settings.AZURE_DEPLOYMENT_NAME,
-            temperature=0.0
-        )
+        llm = get_llm(temperature=0.0)
         
         # Simple test
         response = llm.invoke("Say 'Hello' in one word")
         
         return {
             "status": "success",
-            "message": "Azure OpenAI is working",
-            "test_response": response.content if hasattr(response, 'content') else str(response),
-            "endpoint": settings.AZURE_ENDPOINT,
-            "deployment": settings.AZURE_DEPLOYMENT_NAME
+            "message": f"{settings.LLM_PROVIDER} is working",
+            "provider": settings.LLM_PROVIDER,
+            "test_response": response.content if hasattr(response, 'content') else str(response)
         }
     except ImportError as e:
         return {
             "status": "error",
-            "message": "LangChain modules not available",
+            "message": "Required modules not available",
             "error": str(e),
             "solution": "Run: pip install -r requirements.txt"
         }
     except Exception as e:
         return {
             "status": "error",
-            "message": "Azure OpenAI connection failed",
-            "error": str(e),
-            "check": [
-                "1. Verify Azure endpoint is correct",
-                "2. Check API key is valid",
-                "3. Ensure deployment name matches your Azure OpenAI deployment",
-                "4. Check network connectivity"
-            ]
+            "message": f"LLM connection failed for {settings.LLM_PROVIDER}",
+            "error": str(e)
         }
 
 
@@ -921,3 +1275,186 @@ async def list_predefined_queries(db: Session = Depends(get_db)):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error loading queries: {str(e)}")
+
+
+# Memory/Session Management Endpoints
+
+class SessionRequest(BaseModel):
+    session_id: str
+
+
+class ConversationHistoryResponse(BaseModel):
+    session_id: str
+    messages: list
+    message_count: int
+
+
+@router.get("/session/{session_id}/history")
+async def get_session_history(
+    session_id: str,
+    limit: Optional[int] = None,
+    include_deleted: bool = False,
+    db: Session = Depends(get_db)
+):
+    """
+    Get conversation history for a specific session
+    
+    Args:
+        session_id: Unique session identifier
+        limit: Maximum number of messages to return
+        include_deleted: If true, include soft-deleted messages
+    """
+    try:
+        # memory_service = get_memory_service(db)
+        # history = memory_service.get_conversation_history(
+        #     session_id, 
+        #     limit=limit,
+        #     include_deleted=include_deleted
+        # )
+        history = []
+        return {
+            "session_id": session_id,
+            "messages": history,
+            "message_count": len(history)
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error retrieving session history: {str(e)}")
+
+
+@router.delete("/session/{session_id}/history")
+async def clear_session_history(
+    session_id: str,
+    hard_delete: bool = False,
+    db: Session = Depends(get_db)
+):
+    """
+    Clear conversation history for a specific session (soft delete by default)
+    
+    Args:
+        session_id: Unique session identifier
+        hard_delete: If true, permanently delete records; otherwise soft delete
+    """
+    try:
+        # memory_service = get_memory_service(db)
+        # count = memory_service.clear_session_history(session_id, hard_delete=hard_delete)
+        count = 0
+        return {
+            "success": True,
+            "message": f"Memory is currently disabled. {'Hard' if hard_delete else 'Soft'} deleted {count} messages for session {session_id}",
+            "deleted_count": count,
+            "hard_delete": hard_delete
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error clearing session history: {str(e)}")
+
+
+@router.post("/session/{session_id}/restore")
+async def restore_session_history(
+    session_id: str,
+    db: Session = Depends(get_db)
+):
+    """
+    Restore soft-deleted conversation history for a session
+    """
+    try:
+        # memory_service = get_memory_service(db)
+        # count = memory_service.restore_session_history(session_id)
+        count = 0
+        return {
+            "success": True,
+            "message": f"Memory is currently disabled. Restored {count} messages for session {session_id}",
+            "restored_count": count
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error restoring session history: {str(e)}")
+
+
+@router.get("/session/{session_id}/last-sql")
+async def get_last_sql_query(
+    session_id: str,
+    db: Session = Depends(get_db)
+):
+    """
+    Get the last SQL query from a session's conversation history
+    """
+    try:
+        # memory_service = get_memory_service(db)
+        # last_sql = memory_service.get_last_sql_query(session_id)
+        last_sql = None
+        return {
+            "session_id": session_id,
+            "last_sql_query": last_sql
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error retrieving last SQL: {str(e)}")
+
+
+@router.get("/session/{session_id}/token-usage")
+async def get_session_token_usage(
+    session_id: str,
+    include_deleted: bool = False,
+    db: Session = Depends(get_db)
+):
+    """
+    Get total token usage for a session
+    
+    Args:
+        session_id: Unique session identifier
+        include_deleted: If true, include soft-deleted messages in calculation
+    """
+    try:
+        # memory_service = get_memory_service(db)
+        # usage = memory_service.get_session_token_usage(session_id, include_deleted=include_deleted)
+        usage = {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0}
+        return usage
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error retrieving token usage: {str(e)}")
+
+
+@router.post("/session/cleanup-expired")
+async def cleanup_expired_sessions(
+    hard_delete: bool = False,
+    db: Session = Depends(get_db)
+):
+    """
+    Clean up expired conversation sessions (older than timeout).
+    Should be called periodically by a background task.
+    
+    Args:
+        hard_delete: If true, permanently delete records; otherwise soft delete
+    """
+    try:
+        memory_service = get_memory_service(db)
+        count = memory_service.cleanup_expired_sessions(hard_delete=hard_delete)
+        return {
+            "success": True,
+            "message": f"{'Hard' if hard_delete else 'Soft'} deleted {count} expired messages",
+            "deleted_count": count,
+            "hard_delete": hard_delete
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error cleaning up sessions: {str(e)}")
+
+
+@router.post("/session/purge-deleted")
+async def purge_deleted_messages(
+    older_than_days: int = 30,
+    db: Session = Depends(get_db)
+):
+    """
+    Permanently delete soft-deleted messages older than specified days.
+    Use for data retention compliance.
+    
+    Args:
+        older_than_days: Delete soft-deleted messages older than this many days
+    """
+    try:
+        memory_service = get_memory_service(db)
+        count = memory_service.purge_deleted_messages(older_than_days=older_than_days)
+        return {
+            "success": True,
+            "message": f"Purged {count} soft-deleted messages older than {older_than_days} days",
+            "purged_count": count
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error purging deleted messages: {str(e)}")

@@ -1,0 +1,39 @@
+# Branch and Geography dimensions for Loan Analytics
+dimensions:
+  - name: dim_branch_id
+    id: dim_loan_brn_pk
+    category: identity
+    data_type: bigint
+    cardinality: high
+    source_table: DIM_BRANCH
+    source_column: dim_branch_id
+    description: "Surrogate primary key for DIM_BRANCH. Use this column for all JOINs to fact tables (NOT branch_id)."
+    is_primary_key: true
+
+  - name: branch_name
+    id: dim_loan_brn_001
+    category: geography
+    data_type: string
+    cardinality: medium
+    source_table: DIM_BRANCH
+    source_column: branch_name
+    description: "Name of the branch"
+
+  - name: branch_region
+    id: dim_loan_brn_002
+    category: geography
+    data_type: string
+    cardinality: low
+    source_table: DIM_BRANCH
+    source_column: region
+    description: "Geographic region of the branch"
+    allowed_values: ["North", "South", "East", "West", "Central"]
+
+  - name: branch_state
+    id: dim_loan_brn_003
+    category: geography
+    data_type: string
+    cardinality: medium
+    source_table: DIM_BRANCH
+    source_column: state
+    description: "The state where the branch is located"

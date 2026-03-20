@@ -1,0 +1,74 @@
+# Collateral and LTV Metrics
+
+# ── Collateral Valuation ────────────────────────────────────────────────────
+name: collateral_valuation
+id: metric_loan_021
+version: "1.0.0"
+category: collateral
+
+definition: "Total valuation amount of pledged collateral"
+formula: "SUM(valuation_amount)"
+
+data_type: decimal
+unit: currency
+grain: snapshot
+
+source_table: FACT_COLLATERAL_VALUATION_SNAPSHOT
+source_column: valuation_amount
+
+dimensions:
+  - collateral_type_name
+  - collateral_category
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - collateral_type_name
+
+certified: true
+owner: Credit Administration Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total collateral value?"
+  - "Show collateral valuation by type"
+
+---
+# ── Average LTV Ratio ──────────────────────────────────────────────────────
+name: average_ltv
+id: metric_loan_022
+version: "1.0.0"
+category: collateral
+
+definition: "Average loan-to-value ratio across collateralized loans"
+formula: "AVG(ltv)"
+
+data_type: decimal
+unit: ratio
+grain: snapshot
+
+source_table: FACT_LTV_SNAPSHOT
+source_column: ltv
+
+dimensions:
+  - loan_account_id
+  - collateral_type_name
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+
+certified: true
+owner: Credit Administration Team
+effective_from: "2024-01-01"
+deprecated: false
+
+notes:
+  - "LTV > 1.0 indicates under-collateralized loan"
+  - "Critical for secured lending risk assessment"
+
+example_queries:
+  - "What is the average LTV by product?"
+  - "How many loans have LTV > 80%?"
+  - "Show LTV trend over the last year"

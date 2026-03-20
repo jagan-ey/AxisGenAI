@@ -1,0 +1,226 @@
+# ════════════════════════════════════════════════════════════════════════════
+# Business Glossary — Loan Analytics Domain
+# Canonical definitions that ensure consistent LLM interpretation.
+# Used by SemanticLayerService to inject authoritative term meanings.
+# ════════════════════════════════════════════════════════════════════════════
+
+glossary:
+
+  # ── Origination Terms ──────────────────────────────────────────────────────
+  - term: Loan Application
+    definition: >
+      A formal request submitted by a customer for a loan product.
+      Tracked in FACT_LOAN_APPLICATION with statuses: SUBMITTED, UNDER_REVIEW,
+      APPROVED, REJECTED, DISBURSED, CANCELLED.
+    synonyms: [application, loan request, application form, loan submission]
+    source_table: FACT_LOAN_APPLICATION
+    key_column: application_status
+
+  - term: Approval Rate
+    definition: >
+      The percentage of loan applications that were approved out of all
+      applications received. Formula: COUNT(approved) / COUNT(all) * 100.
+      Only counts final status, not interim approvals.
+    synonyms: [acceptance rate, sanction rate, approval ratio, approval percentage]
+
+  - term: Rejection Rate
+    definition: >
+      The percentage of loan applications that were rejected.
+      Formula: COUNT(rejected) / COUNT(all) * 100.
+      Complement of approval rate when only APPROVED/REJECTED statuses exist.
+    synonyms: [decline rate, refusal rate, rejection ratio]
+
+  - term: Disbursement
+    definition: >
+      The actual release of loan funds to the borrower after approval.
+      Marked by application_status = 'DISBURSED' and a non-null disbursement_date.
+    synonyms: [loan release, fund release, payout, drawdown]
+
+  - term: Turnaround Time (TAT)
+    definition: >
+      The number of days between application submission and final decision.
+      Calculated as DATEDIFF(day, application_date, decision_date).
+    synonyms: [processing time, cycle time, TAT, response time]
+
+  # ── Account / Servicing Terms ──────────────────────────────────────────────
+  - term: Loan Account
+    definition: >
+      A sanctioned and disbursed loan tracked from origination to closure.
+      Stored in DIM_LOAN_ACCOUNT with SCD2 versioning (is_current = 1 for active record).
+    synonyms: [loan, account, loan number, facility]
+    source_table: DIM_LOAN_ACCOUNT
+
+  - term: Outstanding Principal
+    definition: >
+      The remaining principal balance that the borrower owes.
+      Found in FACT_LOAN_DAILY_SNAPSHOT.outstanding_principal.
+    synonyms: [principal balance, principal outstanding, remaining principal, loan balance]
+
+  - term: Outstanding Balance
+    definition: >
+      Total amount owed including principal + accrued interest + fees.
+      Found in FACT_LOAN_DAILY_SNAPSHOT.outstanding_balance.
+    synonyms: [total outstanding, total balance, balance due, total owed]
+
+  - term: EMI
+    definition: >
+      Equated Monthly Installment — the fixed monthly payment amount comprising
+      principal and interest. Found in FACT_REPAYMENT_SCHEDULE.emi_amount.
+    synonyms: [monthly installment, installment amount, monthly payment, instalment]
+
+  - term: Prepayment
+    definition: >
+      Payment made by borrower in excess of scheduled EMI, reducing principal faster.
+      Identified in FACT_PAYMENT_TRANSACTION.payment_type = 'PREPAYMENT'.
+    synonyms: [early payment, advance payment, pre-payment, excess payment]
+
+  # ── Delinquency Terms ──────────────────────────────────────────────────────
+  - term: DPD (Days Past Due)
+    definition: >
+      Number of days a loan payment is overdue from its scheduled due date.
+      Tracked in FACT_DPD_HISTORY.dpd_days. DPD = 0 means current (not overdue).
+    synonyms: [days past due, days overdue, overdue days, delinquency days]
+
+  - term: DPD Bucket
+    definition: >
+      Categorization of delinquency severity. Standard buckets:
+      Current (0), 1-30, 31-60, 61-90, 91-180, 181-360, 360+.
+      Stored in FACT_DPD_HISTORY.dpd_bucket.
+    synonyms: [delinquency bucket, aging bucket, overdue bucket, dpd band, dpd range]
+
+  - term: Delinquency Rate
+    definition: >
+      Percentage of loan accounts that are past due (DPD > 0) out of total active accounts.
+      Usually calculated at a specific snapshot date.
+    synonyms: [delinquent rate, overdue rate, past due rate, default rate]
+
+  - term: NPA (Non-Performing Asset)
+    definition: >
+      A loan classified as non-performing per RBI norms when DPD exceeds 90 days.
+      Tracked in FACT_NPA_EVENT with classification transitions.
+      NPA categories: Substandard (90-365 DPD), Doubtful (1-3 years), Loss (3+ years).
+    synonyms: [non-performing asset, bad loan, NPA, non-performing loan, defaulted loan]
+
+  - term: SMA (Special Mention Account)
+    definition: >
+      Early warning classification: SMA-0 (1-30 DPD), SMA-1 (31-60 DPD), SMA-2 (61-90 DPD).
+      Tracked in DIM_REGULATORY_CLASSIFICATION.
+    synonyms: [special mention account, SMA, stress account, early warning]
+
+  - term: Slippage
+    definition: >
+      Movement of a loan from performing (Standard) to NPA status.
+      Tracked as a transition in FACT_NPA_EVENT where from = Standard, to = Substandard.
+    synonyms: [NPA slippage, fresh NPA, new NPA, standard to NPA]
+
+  - term: Upgrade
+    definition: >
+      Movement of a loan from NPA back to performing status.
+      Tracked as a transition in FACT_NPA_EVENT where from = Substandard/Doubtful, to = Standard.
+    synonyms: [NPA upgrade, recovery from NPA, NPA to standard]
+
+  # ── Collections Terms ──────────────────────────────────────────────────────
+  - term: Collection Efficiency
+    definition: >
+      Percentage of demanded amount actually collected in a period.
+      Formula: SUM(amount_collected) / SUM(amount_due) * 100.
+    synonyms: [collection rate, recovery rate, collection ratio, collection percentage]
+
+  - term: Promise to Pay (PTP)
+    definition: >
+      A verbal or written commitment from borrower to make payment by a specific date.
+      Tracked in FACT_PROMISE_TO_PAY with promised_date and actual_payment_date.
+    synonyms: [PTP, payment promise, commitment to pay]
+
+  - term: PTP Kept Rate
+    definition: >
+      Percentage of promises to pay that were honored (actual payment made by promised date).
+      Formula: COUNT(kept) / COUNT(all PTP) * 100.
+    synonyms: [promise kept rate, PTP success rate, PTP fulfillment rate]
+
+  # ── Provisioning Terms ─────────────────────────────────────────────────────
+  - term: Provision
+    definition: >
+      Money set aside by the bank as a buffer against potential loan losses.
+      Amount depends on NPA classification and collateral coverage.
+      Tracked in FACT_PROVISIONING_SNAPSHOT.provision_amount.
+    synonyms: [loan loss provision, provisioning, reserve, allowance, provision amount]
+
+  - term: Coverage Ratio
+    definition: >
+      Ratio of provision held to total NPA exposure.
+      Formula: SUM(provision_amount) / SUM(outstanding_balance) for NPA loans.
+    synonyms: [provision coverage, NPA coverage, provision adequacy]
+
+  - term: PCR (Provision Coverage Ratio)
+    definition: >
+      Aggregate provision coverage ratio across all NPAs.
+      Regulatory requirement typically > 70%.
+    synonyms: [PCR, provision coverage ratio, coverage ratio]
+
+  # ── Collateral Terms ───────────────────────────────────────────────────────
+  - term: Collateral
+    definition: >
+      Asset pledged by borrower as security for the loan.
+      Tracked in FACT_COLLATERAL_MASTER with type, value, and lien status.
+    synonyms: [security, pledge, mortgage asset, secured asset, collateral asset]
+
+  - term: LTV (Loan-to-Value)
+    definition: >
+      Ratio of loan outstanding to collateral value.
+      Formula: outstanding_balance / collateral_value * 100.
+      Tracked in FACT_LTV_SNAPSHOT. High LTV (>80%) indicates higher risk.
+    synonyms: [loan to value, LTV ratio, LTV percentage]
+
+  # ── Risk / CAM Terms ───────────────────────────────────────────────────────
+  - term: CAM (Credit Appraisal Memorandum)
+    definition: >
+      Risk assessment document/score generated during loan evaluation.
+      Risk scores tracked in FACT_CAM_RISK_SCORE.
+    synonyms: [credit appraisal, CAM, risk score, credit assessment, credit memo]
+
+  - term: Credit Score
+    definition: >
+      Numerical score representing customer creditworthiness. Sourced from
+      DIM_CUSTOMER_CREDIT_PROFILE.credit_score (e.g., CIBIL score 300-900).
+    synonyms: [CIBIL score, credit rating, creditworthiness score, bureau score]
+
+  # ── Write-Off / Settlement Terms ───────────────────────────────────────────
+  - term: Write-Off
+    definition: >
+      Accounting action to remove a bad loan from the bank's books.
+      Tracked in FACT_WRITE_OFF_EVENT. Does not absolve the borrower.
+    synonyms: [written off, loan write-off, write off, bad debt write-off]
+
+  - term: Settlement
+    definition: >
+      Agreement where borrower pays a negotiated amount less than total outstanding
+      to close the loan. Tracked in FACT_SETTLEMENT_EVENT.
+    synonyms: [OTS, one-time settlement, compromise settlement, negotiated settlement]
+
+  - term: Restructuring
+    definition: >
+      Modification of loan terms (tenure, rate, EMI) to help borrower repay.
+      Tracked in FACT_RESTRUCTURING_EVENT with old and new terms.
+    synonyms: [loan restructuring, rescheduling, modification, loan modification]
+
+  # ── SCD2 / Technical Terms ─────────────────────────────────────────────────
+  - term: SCD2 (Slowly Changing Dimension Type 2)
+    definition: >
+      Versioning pattern used for all dimension tables. Each change creates a new row.
+      is_current = 1 identifies the latest active record. Historical records have
+      is_current = 0 with effective_from and effective_to dates.
+    synonyms: [slowly changing dimension, SCD type 2, SCD2, versioned dimension]
+
+  - term: Snapshot
+    definition: >
+      Point-in-time capture of loan metrics. Snapshot tables store daily/periodic
+      state (e.g., FACT_LOAN_DAILY_SNAPSHOT captures balances every day).
+      Always filter by snapshot_date for time-specific queries.
+    synonyms: [daily snapshot, point in time, as-of date, snapshot date]
+
+  - term: Active Record
+    definition: >
+      The current version of a dimension record, identified by is_current = 1.
+      ALWAYS filter dimensions with is_current = 1 unless historical analysis needed.
+    synonyms: [current record, latest version, active version]

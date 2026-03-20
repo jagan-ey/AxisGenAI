@@ -1,0 +1,40 @@
+# Metric: Loan Application Count
+name: application_count
+id: metric_loan_001
+version: "1.0.0"
+category: origination
+
+definition: "Total number of loan applications received"
+formula: "COUNT(fact_loan_application_id)"
+
+data_type: integer
+unit: applications
+grain: application
+
+# Source mapping
+source_table: FACT_LOAN_APPLICATION
+source_column: fact_loan_application_id
+
+dimensions:
+  - customer_id
+  - risk_segment
+  - branch_name
+  - branch_region
+  - application_date
+  - application_status
+
+allowed_filters:
+  - application_date
+  - application_status
+  - branch_region
+
+# Governance
+certified: true
+owner: Loan Origination Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total application count for last month?"
+  - "Show application count by region"
+  - "How many applications were rejected?"

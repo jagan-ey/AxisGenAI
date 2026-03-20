@@ -53,6 +53,25 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Table initialization error: {e} - continuing anyway")
     
+    # Initialize Semantic Layer Service (Tier 1 + 2 deterministic resolver)
+    if settings.SEMANTIC_LAYER_ENABLED:
+        try:
+            from app.services.semantic_layer_service import SemanticLayerService
+            from app.services.orchestrator_agent import set_semantic_layer_service
+
+            sls = SemanticLayerService(semantic_layer_path=settings.SEMANTIC_LAYER_PATH)
+            sls.load()
+            set_semantic_layer_service(sls)
+            logger.info(
+                f"✅ Semantic layer loaded — "
+                f"{len(sls.metrics)} metrics, {len(sls.dimensions)} dimensions, "
+                f"{len(sls.joins)} joins, {len(sls.glossary)} glossary entries, "
+                f"{len(sls.kpis)} KPIs, {len(sls.query_templates)} templates, "
+                f"{len(sls.validation_rules)} validation rules"
+            )
+        except Exception as e:
+            logger.warning(f"Semantic layer initialization failed: {e} — continuing without it")
+    
     yield
     
     # Shutdown

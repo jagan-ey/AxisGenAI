@@ -1,0 +1,85 @@
+# Time dimensions for Loan Analytics (mapped to DIM_DATE with Indian fiscal calendar)
+dimensions:
+  - name: dim_date_id
+    id: dim_loan_time_pk
+    category: identity
+    data_type: bigint
+    cardinality: high
+    source_table: DIM_DATE
+    source_column: dim_date_id
+    description: "Surrogate primary key for DIM_DATE. Use this column for all JOINs to fact tables."
+    is_primary_key: true
+
+  - name: date_value
+    id: dim_loan_time_001
+    category: time
+    data_type: date
+    cardinality: high
+    source_table: DIM_DATE
+    source_column: date_value
+    description: "Calendar date"
+
+  - name: month_name
+    id: dim_loan_time_002
+    category: time
+    data_type: string
+    cardinality: low
+    source_table: DIM_DATE
+    source_column: month_name
+    description: "Calendar month name (e.g., January, February)"
+
+  - name: quarter_number
+    id: dim_loan_time_003
+    category: time
+    data_type: integer
+    cardinality: low
+    source_table: DIM_DATE
+    source_column: quarter_number
+    description: "Calendar quarter (1-4)"
+    allowed_values: [1, 2, 3, 4]
+
+  - name: year
+    id: dim_loan_time_004
+    category: time
+    data_type: integer
+    cardinality: low
+    source_table: DIM_DATE
+    source_column: year
+    description: "Calendar year"
+
+  - name: fiscal_year
+    id: dim_loan_time_005
+    category: time
+    data_type: integer
+    cardinality: low
+    source_table: DIM_DATE
+    source_column: fiscal_year
+    description: "Indian fiscal year (April to March)"
+
+  - name: fiscal_quarter
+    id: dim_loan_time_006
+    category: time
+    data_type: integer
+    cardinality: low
+    source_table: DIM_DATE
+    source_column: fiscal_quarter
+    description: "Indian fiscal quarter (Q1=Apr-Jun, Q2=Jul-Sep, Q3=Oct-Dec, Q4=Jan-Mar)"
+    allowed_values: [1, 2, 3, 4]
+
+  - name: is_rbi_reporting_day
+    id: dim_loan_time_007
+    category: time
+    data_type: boolean
+    cardinality: low
+    source_table: DIM_DATE
+    source_column: is_rbi_reporting_day
+    description: "Flag indicating if this date is an RBI reporting date"
+
+  - name: is_month_end
+    id: dim_loan_time_008
+    category: time
+    data_type: boolean
+    cardinality: low
+    source_table: DIM_DATE
+    source_column: is_month_end
+    description: "Flag indicating if this is a month-end date"

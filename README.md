@@ -1,587 +1,452 @@
-# GenAI Continuous Controls Monitoring (CCM) Platform
+# GenAI CCM — AI-Powered Loan Analytics Platform
 
-A GenAI-powered chat interface for banking controls monitoring that converts natural language queries into SQL using multi-agent LLMs, vector knowledge base (RAG), and strict database separation.
+A **"Talk to Data"** platform that enables natural-language querying of loan portfolio data. Users ask questions in plain English; the system translates them into SQL, executes against a SQL Server data warehouse, and returns results with AI-generated visualizations and business insights.
 
-## Table of Contents
+Built for banking and financial services teams to monitor **NPA, delinquency, collections, provisioning, origination**, and other loan metrics without writing SQL.
 
-- [Overview](#overview)
-- [Prerequisites](#prerequisites)
-- [Architecture](#architecture)
-- [Installation & Setup](#installation--setup)
-- [Configuration](#configuration)
-- [Running the Application](#running-the-application)
-- [Development Workflow](#development-workflow)
-- [Understanding the System](#understanding-the-system)
-- [Troubleshooting](#troubleshooting)
-- [Project Structure](#project-structure)
-- [Environment Variables](#environment-variables)
+---
 
-## Overview
+## Features
 
-### What it does
+- **Multi-Agent Architecture** — Orchestrator routes queries through specialized agents (SQL generation, validation, follow-up clarification, insight generation, conversational handling).
+- **Natural Language to SQL** — LLM-powered T-SQL generation with schema awareness and automatic error correction.
+- **Semantic Layer** — YAML-based metric/dimension definitions, certified KPIs (GNPA%, NNPA%, PCR, etc.), glossary, and validation rules for deterministic context resolution.
+- **AI Insights & Drill-Down** — Auto-generated business insights with chart recommendations and WHY analysis.
+- **Data Masking** — PII and financial data masking before LLM calls (mask on send, unmask on receive).
+- **Vector Knowledge Base** — ChromaDB + Sentence-Transformers for semantic search over schema documentation and business rules.
+- **LLM Response Caching** — In-memory TTL cache to avoid redundant LLM calls.
+- **Conversation Memory** — Database-backed conversation history with token usage tracking and session management.
+- **SSO Authentication** — OAuth2/OIDC, SAML, reverse proxy auth, and legacy username/password. Role-based access (admin, approver, user).
+- **Report Approval Workflow** — Submit reports for approval, track status.
+- **Report Scheduling** — Daily/weekly/monthly recurring report generation.
+- **Predefined Queries** — Curated high-accuracy canned queries for common analytics questions.
+- **Speech-to-Text** — Voice input for natural-language queries.
+- **Dual LLM Support** — Azure OpenAI (GPT-4o-mini) and Google Gemini (gemini-1.5-pro).
 
-- **Natural Language to SQL**: Converts user questions into SQL queries using Azure OpenAI (GPT-4o)
-- **Dual Mode Operation**:
-  - **Conversation Mode**: Answers questions using conversational agent (no SQL execution)
-  - **Report Mode**: Generates and executes SQL queries on the knowledge base database
-- **Multi-Agent System**: Intelligent routing through specialized agents (Orchestrator, SQLMaker, Validator, FollowUp, Conversational)
-- **Vector Knowledge Base**: ChromaDB-powered RAG system enriched with database schema, sample data, and business documents
-- **Saved Queries**: Predefined queries with guaranteed accuracy
-
-### Key Features
-
-- ✅ SELECT-only SQL generation (read-only safety)
-- ✅ Schema-aware query generation
-- ✅ Automatic SQL validation and error correction
-- ✅ Follow-up questions for ambiguous queries
-- ✅ Separate databases for application data vs. regulatory data
-- ✅ Vector search for domain knowledge retrieval
-
-## Prerequisites
-
-Before you begin, ensure you have:
-
-- **Python 3.10+** installed
-- **Node.js 16+** and npm installed
-- **SQL Server** (local or remote) with:
-  - Application database (`ccm_genai`) - will be created automatically
-  - Knowledge Base database (`regulatory_data_mart` or your custom name) - must exist with tables
-- **Azure OpenAI** account with:
-  - API key
-  - Endpoint URL
-  - GPT-4o deployment
-- **ODBC Driver 17 for SQL Server** installed (for Windows) or `unixODBC` (for Linux/Mac)
-
-### Verify Prerequisites
-
-```bash
-# Check Python version
-python --version  # Should be 3.10+
-
-# Check Node.js version
-node --version    # Should be 16+
-
-# Check npm
-npm --version
-
-# Verify SQL Server connection (Windows)
-sqlcmd -S your_server -U your_username -Q "SELECT @@VERSION"
-```
+---
 
 ## Architecture
 
-### High-Level Architecture
-
 ```
-┌─────────────────┐
-│  React Frontend │  ← Chat UI with mode toggle (Conversation/Report)
-└────────┬────────┘
-         │ HTTP/REST
-┌────────▼────────────────────────┐
-│     FastAPI Backend             │
-│  ┌──────────────────────────┐  │
-│  │   Orchestrator Agent     │  │  ← Routes queries to appropriate agent
-│  └──────────┬───────────────┘  │
-│             │                   │
-│  ┌──────────▼───────────────┐  │
-│  │   SQLMaker Agent        │  │  ← Generates SQL from natural language
-│  │   SQL Validator Agent   │  │  ← Fixes SQL errors
-│  │   FollowUp Agent        │  │  ← Asks clarifying questions
-│  │   Conversational Agent  │  │  ← Handles non-SQL queries
-│  └──────────┬───────────────┘  │
-└─────────────┼──────────────────┘
-              │
-    ┌─────────┴─────────┐
-    │                   │
-┌───▼────────┐    ┌─────▼──────────────┐
-│  App DB    │    │  KB DB             │
-│ (ccm_genai)│    │ (regulatory_data)  │
-│            │    │                    │
-│ - users    │    │ - SUPER_CUSTOMER_  │
-│ - queries  │    │   DIM              │
-│ - reports  │    │ - SUPER_LOAN_      │
-└────────────┘    │   ACCOUNT_DIM      │
-                  │ - GOLD_COLLATERAL_ │
-                  │   DIM              │
-                  └────────────────────┘
-                         │
-                  ┌──────▼──────┐
-                  │  ChromaDB   │  ← Vector knowledge base (RAG)
-                  │  (Vector DB) │
-                  └─────────────┘
-```
-
-### Database Architecture
-
-The platform uses **two separate SQL Server databases**:
-
-1. **Application DB (`ccm_genai`)**:
-   - Stores application-specific data
-   - Tables: `users`, `predefined_queries`, `approval_requests`, `scheduled_reports`
-   - Created automatically via `scripts/init_db.py`
-   - **Note**: This database is separate from the KB database, so its tables are never loaded into the KB
-
-2. **Knowledge Base DB (`regulatory_data_mart`)**:
-   - Contains regulatory/star-schema dimension tables
-   - Examples: `SUPER_CUSTOMER_DIM`, `SUPER_LOAN_ACCOUNT_DIM`, `GOLD_COLLATERAL_DIM`
-   - Used for SQL generation/execution and knowledge base building
-   - **Must exist before running the application**
-
-## Installation & Setup
-
-### Step 1: Clone and Navigate
-
-```bash
-cd AxisGenAI  # or your project directory
-```
-
-### Step 2: Backend Setup
-
-```bash
-# Navigate to backend directory
-cd backend
-
-# Create virtual environment
-python -m venv venv
-
-# Activate virtual environment
-# Windows:
-venv\Scripts\activate
-# Linux/Mac:
-# source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-```
-
-**Note**: If you encounter issues installing dependencies, ensure you have:
-- Microsoft Visual C++ Build Tools (Windows)
-- `python3-dev` and `build-essential` (Linux)
-
-### Step 3: Frontend Setup
-
-```bash
-# Navigate to frontend directory (from project root)
-cd frontend
-
-# Install dependencies
-npm install
-```
-
-### Step 4: Configure Environment Variables
-
-1. Copy the example environment file:
-   ```bash
-   cd backend
-   copy env.example .env  # Windows
-   # cp env.example .env  # Linux/Mac
-   ```
-
-2. Edit `.env` file with your configuration (see [Configuration](#configuration) section below)
-
-### Step 5: Initialize Application Database
-
-```bash
-cd backend
-python scripts/init_db.py
+┌─────────────────────────────────────────────────────────────────────────────────────┐
+│                                     FRONTEND                                        │
+│                            React 18 + Vite + Chart.js                               │
+│                                                                                     │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌────────────────────────┐   │
+│  │    Login /    │  │    Chat      │  │   Chart      │  │  Approvals Dashboard   │   │
+│  │     SSO      │  │  Interface   │  │  Renderer    │  │  + Report Scheduling   │   │
+│  └──────────────┘  └──────────────┘  └──────────────┘  └────────────────────────┘   │
+│                           │  Speech-to-Text                                          │
+└───────────────────────────┼──────────────────────────────────────────────────────────┘
+                            │  HTTP / REST (Axios)
+                            ▼
+┌───────────────────────────────────────────────────────────────────────────────────────┐
+│                              NGINX (Production)                                       │
+│                     Reverse Proxy · SPA Routing · Gzip · TLS                          │
+└───────────────────────────┬───────────────────────────────────────────────────────────┘
+                            │  /api/*
+                            ▼
+┌───────────────────────────────────────────────────────────────────────────────────────┐
+│                         BACKEND — FastAPI (Python 3.11)                                │
+│                                                                                       │
+│  ┌─────────────────────────────────────────────────────────────────────────────────┐  │
+│  │                            API Layer (Uvicorn)                                  │  │
+│  │   /api/auth/*    /api/chat/ask    /api/reports/*    /api/health                 │  │
+│  └────────┬──────────────┬───────────────┬─────────────────────────────────────────┘  │
+│           │              │               │                                            │
+│           ▼              ▼               ▼                                            │
+│  ┌──────────────┐  ┌───────────────────────────────────────────┐  ┌──────────────┐   │
+│  │   Auth /     │  │          MULTI-AGENT ORCHESTRATION        │  │   Report     │   │
+│  │   SSO        │  │                                           │  │   Approval   │   │
+│  │  Service     │  │  ┌─────────────────────────────────────┐  │  │   & Sched.   │   │
+│  └──────────────┘  │  │       Orchestrator Agent            │  │  └──────────────┘   │
+│                    │  │  (Routes: predefined → SQL → conv.) │  │                     │
+│                    │  └──────────┬──────────┬────────────────┘  │                     │
+│                    │             │          │                   │                     │
+│                    │     ┌───────┴──┐  ┌────┴──────────┐       │                     │
+│                    │     ▼          ▼  ▼               ▼       │                     │
+│                    │  ┌────────┐ ┌──────────┐ ┌─────────────┐  │                     │
+│                    │  │Follow- │ │Multi-Agent│ │Conversation-│  │                     │
+│                    │  │Up Agent│ │SQL Service│ │  al Agent   │  │                     │
+│                    │  │(Clarif)│ │           │ │ (Non-SQL)   │  │                     │
+│                    │  └────────┘ │ ┌───────┐│ └─────────────┘  │                     │
+│                    │             │ │SQL    ││                   │                     │
+│                    │             │ │Maker  ││                   │                     │
+│                    │             │ │Agent  ││                   │                     │
+│                    │             │ └───┬───┘│                   │                     │
+│                    │             │     ▼    │                   │                     │
+│                    │             │ ┌───────┐│                   │                     │
+│                    │             │ │SQL    ││                   │                     │
+│                    │             │ │Valid. ││                   │                     │
+│                    │             │ │Agent  ││                   │                     │
+│                    │             │ └───────┘│                   │                     │
+│                    │             └─────┬────┘                   │                     │
+│                    │                   ▼                        │                     │
+│                    │            ┌─────────────┐                │                     │
+│                    │            │Insight Agent │                │                     │
+│                    │            │(Charts + WHY)│                │                     │
+│                    │            └──────────────┘                │                     │
+│                    └───────────────────────────────────────────┘                     │
+│                                                                                       │
+│  ┌──────────────────────────────── SERVICES ──────────────────────────────────────┐   │
+│  │                                                                                │   │
+│  │  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐ ┌───────────────────────┐ │   │
+│  │  │  Semantic     │ │  Data        │ │  LLM         │ │  Conversation         │ │   │
+│  │  │  Layer        │ │  Masking     │ │  Cache       │ │  Memory               │ │   │
+│  │  │  Service      │ │  Service     │ │  Service     │ │  Service              │ │   │
+│  │  └──────┬───────┘ └──────────────┘ └──────────────┘ └───────────────────────┘ │   │
+│  │         │                                                                      │   │
+│  │  ┌──────┴───────┐ ┌──────────────┐ ┌──────────────┐ ┌───────────────────────┐ │   │
+│  │  │  Schema       │ │  Prompt      │ │  Predefined  │ │  Vector Knowledge     │ │   │
+│  │  │  Helper       │ │  Loader      │ │  Queries     │ │  Base (ChromaDB)      │ │   │
+│  │  └──────────────┘ └──────────────┘ └──────────────┘ └───────────────────────┘ │   │
+│  └────────────────────────────────────────────────────────────────────────────────┘   │
+│                                                                                       │
+│  ┌──────────────────────────────── LLM FACTORY ──────────────────────────────────┐   │
+│  │            ┌──────────────────┐         ┌──────────────────┐                  │   │
+│  │            │  Azure OpenAI    │         │  Google Gemini   │                  │   │
+│  │            │  (GPT-4o-mini)   │         │  (gemini-1.5-pro)│                  │   │
+│  │            └──────────────────┘         └──────────────────┘                  │   │
+│  └────────────────────────────────────────────────────────────────────────────────┘   │
+└──────────────┬────────────────────────────────────┬───────────────────────────────────┘
+               │                                    │
+               ▼                                    ▼
+┌──────────────────────────────┐  ┌──────────────────────────────────────────────────────┐
+│      SQL Server (ODBC)       │  │              Semantic Layer (YAML)                    │
+│                              │  │                                                      │
+│  ┌────────────────────────┐  │  │  ┌───────────┐ ┌────────┐ ┌───────┐ ┌────────────┐  │
+│  │   Dimension Tables     │  │  │  │Dimensions │ │Metrics │ │ KPIs  │ │  Glossary  │  │
+│  │   DIM_CUSTOMER         │  │  │  │ (9 files) │ │(7 cat.)│ │ (16)  │ │  (25+ def) │  │
+│  │   DIM_LOAN_ACCOUNT     │  │  │  └───────────┘ └────────┘ └───────┘ └────────────┘  │
+│  │   DIM_PRODUCT ...      │  │  │  ┌───────────┐ ┌─────────────┐ ┌────────────────┐   │
+│  ├────────────────────────┤  │  │  │  Joins    │ │  Query      │ │  Validation    │   │
+│  │   Fact Tables          │  │  │  │           │ │  Templates  │ │  Rules         │   │
+│  │   FACT_LOAN_DAILY_*    │  │  │  └───────────┘ └─────────────┘ └────────────────┘   │
+│  │   FACT_NPA_EVENT       │  │  │                                                      │
+│  │   FACT_DPD_HISTORY ... │  │  └──────────────────────────────────────────────────────┘
+│  ├────────────────────────┤  │
+│  │   App Tables           │  │  ┌──────────────────────────────────────────────────────┐
+│  │   users                │  │  │         ChromaDB (Vector Store)                       │
+│  │   conversation_history │  │  │   Schema docs · Column definitions · Business rules  │
+│  │   predefined_queries   │  │  │   Sentence-Transformers (all-MiniLM-L6-v2)           │
+│  │   approval_requests    │  │  └──────────────────────────────────────────────────────┘
+│  │   scheduled_reports    │  │
+│  └────────────────────────┘  │
+└──────────────────────────────┘
 ```
 
-This creates the `ccm_genai` database and all required tables.
-
-### Step 6: Build Knowledge Base
-
-```bash
-cd backend
-python scripts/build_knowledge_base.py
-```
-
-You'll be prompted with options:
-1. **Full knowledge base** (schema + sample data + documents) - Recommended for first-time setup
-2. **Schema only** - Fast setup, no sample data
-3. **Schema + sample data** - Good balance
-4. **Clear existing knowledge base** - For cleanup
-5. **Show statistics** - View current KB stats
-
-**Important**: Ensure your Knowledge Base database (`regulatory_data_mart`) exists and contains tables before running this script.
-
-## Configuration
-
-### Environment Variables
-
-Create a `.env` file in the `backend` directory with the following variables:
-
-```env
-# ============================================
-# Azure OpenAI Configuration
-# ============================================
-AZURE_OPENAI_API_KEY=your_api_key_here
-AZURE_OPENAI_ENDPOINT=https://your-resource.openai.azure.com/
-AZURE_OPENAI_CHAT_DEPLOYMENT=gpt-4o
-AZURE_OPENAI_API_VERSION=2025-01-01-preview
-
-# ============================================
-# Application Database (ccm_genai)
-# ============================================
-DB_SERVER=your_sql_server_name
-DB_NAME=ccm_genai
-DB_USERNAME=your_db_username
-DB_PASSWORD=your_db_password
-DB_DRIVER=ODBC Driver 17 for SQL Server
-
-# ============================================
-# Knowledge Base Database (regulatory_data_mart)
-# ============================================
-# Optional: If not set, defaults to App DB settings
-KB_DB_SERVER=your_sql_server_name          # Optional, defaults to DB_SERVER
-KB_DB_NAME=regulatory_data_mart            # Your KB database name
-KB_DB_USERNAME=your_db_username             # Optional, defaults to DB_USERNAME
-KB_DB_PASSWORD=your_db_password             # Optional, defaults to DB_PASSWORD
-KB_DB_DRIVER=ODBC Driver 17 for SQL Server
-
-# ============================================
-# Vector Knowledge Base (ChromaDB)
-# ============================================
-VECTOR_DB_PATH=data/vector_db               # Relative to backend directory
-KNOWLEDGE_BASE_COLLECTION=ccm_knowledge_base
-
-# ============================================
-# Optional: BIU Contact Information
-# ============================================
-BIU_SPOC_NAME=BIU Support Team
-BIU_SPOC_EMAIL=biu.support@bank.com
-BIU_SPOC_PHONE=+91-22-2425-2525
-BIU_SPOC_EXTENSION=Ext. 1234
-```
-
-### Configuration Tips
-
-- **Database Connection**: Use Windows Authentication or SQL Server Authentication
-- **KB Database**: Can be on the same server as App DB or different server
-- **Vector DB Path**: Default is `data/vector_db` relative to `backend` directory
-- **ODBC Driver**: Ensure the driver name matches your installed driver version
-
-## Running the Application
-
-### Start Backend Server
-
-```bash
-cd backend
-# Ensure virtual environment is activated
-uvicorn app.main:app --reload
-```
-
-The backend will start on `http://localhost:8000`
-
-**Verify backend is running**:
-- Open `http://localhost:8000/docs` for Swagger UI
-- Open `http://localhost:8000/health` for health check
-
-### Start Frontend Development Server
-
-```bash
-cd frontend
-npm run dev
-```
-
-The frontend will start on `http://localhost:5173` (or another port if 5173 is busy)
-
-### Access the Application
-
-Open your browser and navigate to:
-```
-http://localhost:5173
-```
-
-## Development Workflow
-
-### Typical Development Flow
-
-1. **Make code changes** in `backend/app/` or `frontend/src/`
-2. **Backend auto-reloads** (if using `--reload` flag)
-3. **Frontend hot-reloads** automatically
-4. **Test changes** in the browser
-
-### Rebuilding Knowledge Base
-
-After schema changes in your KB database:
-
-```bash
-cd backend
-python scripts/build_knowledge_base.py
-# Choose option 4 to clear, then option 1 to rebuild
-```
-
-### Viewing Logs
-
-Backend logs appear in the terminal where `uvicorn` is running. For more detailed logging:
-
-```bash
-# Set log level in .env or config.py
-LOG_LEVEL=DEBUG
-```
-
-### Testing SQL Generation
-
-1. Start the application
-2. Switch to **Report mode** in the chat UI
-3. Ask questions like:
-   - "How many active loans are there?"
-   - "Show me all customers with overdue payments"
-   - "List all NPA accounts"
-
-### Debugging Tips
-
-- **SQL Errors**: Check backend terminal for full error messages
-- **Agent Routing**: Look for agent badges in chat UI to see which agent handled the query
-- **Knowledge Base**: Use `build_knowledge_base.py` option 5 to view KB statistics
-- **Database Connection**: Test with `sqlcmd` or SSMS before running the app
-
-## Understanding the System
-
-### Agent Flow
+### Request Flow
 
 ```
-User Query
-    │
-    ▼
-┌─────────────────┐
-│  Orchestrator   │  ← Decides: predefined query, SQL generation, or conversational?
-└────────┬────────┘
-         │
-    ┌────┴────┬──────────────┐
-    │         │              │
-    ▼         ▼              ▼
-Predefined  SQLMaker    Conversational
-Query       Agent       Agent
-    │         │              │
-    │         ▼              │
-    │    FollowUp?          │
-    │    (if ambiguous)     │
-    │         │              │
-    │         ▼              │
-    │    SQL Execution       │
-    │         │              │
-    │         ▼              │
-    │    Validator?          │
-    │    (if error)          │
-    │         │              │
-    └─────────┴──────────────┘
-              │
-              ▼
-         Response to User
+User Question ──► Frontend ──► /api/chat/ask
+                                     │
+                          ┌──────────▼──────────┐
+                          │  Data Masking (PII)  │
+                          └──────────┬──────────┘
+                                     ▼
+                          ┌─────────────────────┐
+                          │  Orchestrator Agent  │──── Predefined query match? ──► Return cached result
+                          └──────────┬──────────┘
+                                     │
+                    ┌────────────────┼────────────────┐
+                    ▼                ▼                ▼
+             ┌────────────┐  ┌─────────────┐  ┌──────────────┐
+             │ Follow-Up  │  │ SQL Maker   │  │Conversational│
+             │   Agent    │  │   Agent     │  │    Agent     │
+             │(ambiguous?)│  │(NL → T-SQL) │  │ (non-SQL)    │
+             └─────┬──────┘  └──────┬──────┘  └──────────────┘
+                   │                │
+                   ▼                ▼
+          clarification      ┌─────────────┐
+           questions         │SQL Validator │
+                             │   Agent     │
+                             └──────┬──────┘
+                                    ▼
+                             ┌─────────────┐
+                             │Execute on DB │
+                             └──────┬──────┘
+                                    ▼
+                             ┌─────────────┐
+                             │Insight Agent │
+                             │Charts + WHY  │
+                             └──────┬──────┘
+                                    ▼
+                          ┌──────────────────┐
+                          │ Data Unmasking   │
+                          └────────┬─────────┘
+                                   ▼
+                          Response + Charts + Insights ──► Frontend
 ```
 
-### Knowledge Base Building Process
+---
 
-1. **Schema Introspection**: Reads table/column definitions from KB database
-   - Uses `get_kb_engine()` which connects to the KB database (not the app database)
-2. **LLM Enrichment**: Adds business descriptions, synonyms, relationships
-3. **Sample Data**: Optionally includes value patterns from actual data
-4. **Document Ingestion**: Processes PDF/DOCX/TXT business documents
-5. **Chunking**: Splits content into manageable chunks
-6. **Embedding**: Generates vector embeddings using SentenceTransformers
-7. **Storage**: Stores in ChromaDB for semantic search
+## Tech Stack
 
-### Query Processing Flow
+| Layer | Technology |
+|---|---|
+| **Backend** | Python 3.11, FastAPI, Uvicorn, SQLAlchemy, LangChain |
+| **Frontend** | React 18, Vite, Chart.js, Axios |
+| **Database** | Microsoft SQL Server (ODBC Driver 17) |
+| **LLM Providers** | Azure OpenAI (GPT-4o-mini), Google Gemini (gemini-1.5-pro) |
+| **Vector Store** | ChromaDB, Sentence-Transformers (all-MiniLM-L6-v2) |
+| **Auth** | JWT, bcrypt, SSO (OAuth2/OIDC, SAML) |
+| **Infrastructure** | Docker, Nginx |
 
-1. **User submits query** in Report mode
-2. **Orchestrator** checks if it matches a predefined query
-3. If not, **SQLMaker** retrieves relevant schema from vector KB
-4. **SQLMaker** generates SQL using LLM with schema context
-5. **FollowUp agent** may ask clarifying questions if ambiguous
-6. **SQL executed** on KB database
-7. If error, **SQL Validator** attempts to fix the query
-8. **Results returned** to user
-
-## Troubleshooting
-
-### Common Issues
-
-#### 1. Database Connection Errors
-
-**Error**: `[Microsoft][ODBC Driver 17 for SQL Server][SQL Server]Login failed`
-
-**Solutions**:
-- Verify SQL Server is running
-- Check username/password in `.env`
-- Ensure SQL Server allows SQL authentication (if not using Windows auth)
-- Test connection with `sqlcmd`:
-  ```bash
-  sqlcmd -S your_server -U your_username -P your_password
-  ```
-
-#### 2. ODBC Driver Not Found
-
-**Error**: `[Microsoft][ODBC Driver Manager] Data source name not found`
-
-**Solutions**:
-- Install ODBC Driver 17 for SQL Server
-- Verify driver name in `.env` matches installed driver
-- List available drivers:
-  ```bash
-  # Windows PowerShell
-  Get-OdbcDriver | Select-Object Name
-  ```
-
-#### 3. Knowledge Base Build Fails
-
-**Error**: `Could not parse JSON response` or `NoneType object has no attribute`
-
-**Solutions**:
-- Ensure Azure OpenAI credentials are correct
-- Check internet connection
-- Verify KB database exists and has tables
-- Try clearing KB first (option 4), then rebuilding
-
-#### 4. Vector DB File Lock Errors (Windows)
-
-**Error**: `[WinError 32] The process cannot access the file`
-
-**Solutions**:
-- Close any applications using ChromaDB files
-- Stop the backend server
-- Use `build_knowledge_base.py` option 4 → option 2 (delete files)
-- Restart backend
-
-#### 5. Frontend Can't Connect to Backend
-
-**Error**: `Network Error` or `CORS error`
-
-**Solutions**:
-- Verify backend is running on `http://localhost:8000`
-- Check `CORS_ORIGINS` in backend config
-- Ensure frontend is using correct API URL in `src/services/api.js`
-
-#### 6. SQL Generation Uses Wrong Tables
-
-**Issue**: SQLMaker generates queries with non-existent tables
-
-**Solutions**:
-- Rebuild knowledge base to include latest schema
-- Verify KB database has the expected tables
-- Check that table names in KB match actual database tables
-
-#### 7. Import Errors
-
-**Error**: `ModuleNotFoundError: No module named 'chromadb'`
-
-**Solutions**:
-- Ensure virtual environment is activated
-- Reinstall dependencies: `pip install -r requirements.txt`
-- Check Python version (3.10+)
-
-### Getting Help
-
-- Check backend logs in terminal
-- Review error messages in browser console (F12)
-- Verify all environment variables are set correctly
-- Ensure all prerequisites are installed
+---
 
 ## Project Structure
 
 ```
-AxisGenAI/
+loans/
 ├── backend/
 │   ├── app/
-│   │   ├── api/                    # API endpoints
-│   │   │   ├── chat.py             # Main chat endpoint
-│   │   │   ├── auth.py             # Authentication
-│   │   │   └── reports.py          # Report management
-│   │   ├── services/               # Business logic
-│   │   │   ├── sql_maker_agent.py  # SQL generation agent
-│   │   │   ├── sql_validator_agent.py  # SQL validation agent
-│   │   │   ├── followup_agent.py   # Follow-up questions agent
-│   │   │   ├── orchestrator_agent.py  # Query routing agent
-│   │   │   ├── conversational_agent.py  # Conversational agent
-│   │   │   ├── knowledge_base_processor.py  # KB building logic
-│   │   │   ├── vector_knowledge_base.py  # ChromaDB wrapper
-│   │   │   └── predefined_queries_db.py  # Saved queries
-│   │   ├── core/
-│   │   │   ├── config.py           # Configuration settings
-│   │   │   └── database.py         # Database connections
-│   │   └── main.py                 # FastAPI app entry point
-│   ├── scripts/
-│   │   ├── init_db.py              # Initialize app database
-│   │   └── build_knowledge_base.py # Build vector KB
-│   ├── data/
-│   │   ├── vector_db/              # ChromaDB storage (created automatically)
-│   │   └── business_docs/          # Optional: PDF/DOCX/TXT documents
-│   ├── requirements.txt            # Python dependencies
-│   ├── env.example                 # Environment variables template
-│   └── .env                        # Your environment variables (create this)
-│
-└── frontend/
-    ├── src/
-    │   ├── components/
-    │   │   └── ChatInterface.jsx   # Main chat UI component
-    │   ├── services/
-    │   │   └── api.js              # API client
-    │   └── App.jsx                 # React app entry
-    ├── package.json               # Node dependencies
-    └── vite.config.js             # Vite configuration
+│   │   ├── api/              # FastAPI route handlers
+│   │   │   ├── auth.py       # Authentication endpoints
+│   │   │   ├── chat.py       # Main chat/query endpoint
+│   │   │   ├── health.py     # Health check
+│   │   │   └── reports.py    # Approval & scheduling endpoints
+│   │   ├── core/             # Configuration & infrastructure
+│   │   │   ├── config.py     # Environment-driven settings
+│   │   │   ├── database.py   # SQLAlchemy engine & sessions
+│   │   │   ├── llm_factory.py # LLM provider factory
+│   │   │   └── auth_middleware.py
+│   │   ├── database/
+│   │   │   └── schema.py     # Data warehouse schema definitions
+│   │   ├── models/           # SQLAlchemy ORM models
+│   │   ├── prompts/          # LLM prompt templates (JSON)
+│   │   └── services/         # Business logic & agents
+│   │       ├── orchestrator_agent.py      # Query routing
+│   │       ├── sql_maker_agent.py         # NL-to-SQL generation
+│   │       ├── sql_validator_agent.py     # SQL correction
+│   │       ├── multi_agent_sql.py         # Primary + fallback SQL
+│   │       ├── insight_agent.py           # Charts & insights
+│   │       ├── followup_agent.py          # Clarification questions
+│   │       ├── conversational_agent.py    # Non-SQL queries
+│   │       ├── semantic_layer_service.py  # Semantic context resolution
+│   │       ├── data_masking_service.py    # PII/financial masking
+│   │       ├── vector_knowledge_base.py   # ChromaDB semantic search
+│   │       ├── memory_service.py          # Conversation history
+│   │       ├── llm_cache.py              # Response caching
+│   │       └── sso_auth.py              # SSO authentication
+│   ├── data/vector_db/       # ChromaDB persistent storage
+│   ├── scripts/              # Utility scripts
+│   ├── semantic_layer/       # YAML-based semantic definitions
+│   │   └── loan_analytics/
+│   │       ├── dimensions/   # Dimension definitions (9 files)
+│   │       ├── metrics/      # Metric definitions (7 categories)
+│   │       ├── joins/        # Join definitions
+│   │       ├── kpis.yaml     # 16 certified KPIs
+│   │       ├── glossary.yaml # Banking term glossary
+│   │       ├── query_templates.yaml
+│   │       ├── validation_rules.yaml
+│   │       └── access_control.yaml
+│   ├── Dockerfile
+│   ├── entrypoint.sh
+│   └── requirements.txt
+├── frontend/
+│   ├── src/
+│   │   ├── components/       # React UI components
+│   │   ├── contexts/         # Theme & user context providers
+│   │   ├── services/         # API client & SSO service
+│   │   └── App.jsx
+│   ├── Dockerfile
+│   ├── nginx.conf
+│   ├── package.json
+│   └── vite.config.js
+└── loans_db.bak              # SQL Server database backup
 ```
+
+---
+
+## Prerequisites
+
+- **Python** 3.11+
+- **Node.js** 18+
+- **SQL Server** with ODBC Driver 17
+- **Azure OpenAI** API key (or Google Gemini API key)
+
+---
 
 ## Environment Variables
 
-### Required Variables
+Create a `.env` file in the `backend/` directory:
 
-| Variable | Description | Example |
-|----------|-------------|---------|
-| `AZURE_OPENAI_API_KEY` | Azure OpenAI API key | `abc123...` |
-| `AZURE_OPENAI_ENDPOINT` | Azure OpenAI endpoint URL | `https://your-resource.openai.azure.com/` |
-| `AZURE_OPENAI_CHAT_DEPLOYMENT` | Deployment name for chat model | `gpt-4o` |
-| `DB_SERVER` | SQL Server hostname | `localhost` or `server\instance` |
-| `DB_NAME` | Application database name | `ccm_genai` |
-| `DB_USERNAME` | Database username | `sa` or `your_user` |
-| `DB_PASSWORD` | Database password | `your_password` |
-| `KB_DB_NAME` | Knowledge Base database name | `regulatory_data_mart` |
+```env
+# ── LLM Provider ─────────────────────────────────────────
+LLM_PROVIDER=azure                          # azure | gemini
 
-### Optional Variables
+# Azure OpenAI
+AZURE_OPENAI_API_KEY=your-key
+AZURE_OPENAI_ENDPOINT=https://your-resource.openai.azure.com/
+AZURE_OPENAI_CHAT_DEPLOYMENT=gpt-4o-mini
+AZURE_OPENAI_API_VERSION=2025-01-01-preview
 
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `KB_DB_SERVER` | KB database server (if different) | Uses `DB_SERVER` |
-| `KB_DB_USERNAME` | KB database username (if different) | Uses `DB_USERNAME` |
-| `KB_DB_PASSWORD` | KB database password (if different) | Uses `DB_PASSWORD` |
-| `VECTOR_DB_PATH` | Path to ChromaDB storage | `data/vector_db` |
-| `KNOWLEDGE_BASE_COLLECTION` | ChromaDB collection name | `ccm_knowledge_base` |
-| `BIU_SPOC_EMAIL` | BIU support email | `biu.support@bank.com` |
+# Google Gemini (alternative)
+# GEMINI_API_KEY=your-key
+# GEMINI_MODEL=gemini-1.5-pro
+
+# ── Database ─────────────────────────────────────────────
+DB_SERVER=your-server
+DB_NAME=your-database
+DB_USERNAME=your-username
+DB_PASSWORD=your-password
+DB_DRIVER=ODBC Driver 17 for SQL Server
+
+# ── Knowledge Base DB (optional, falls back to main DB) ──
+# KB_DB_SERVER=
+# KB_DB_NAME=
+# KB_DB_USERNAME=
+# KB_DB_PASSWORD=
+
+# ── Application ──────────────────────────────────────────
+CORS_ORIGINS=http://localhost:3000,http://localhost:5173
+DATA_MASKING_ENABLED=True
+SEMANTIC_LAYER_ENABLED=True
+INSIGHT_ENABLED=True
+INSIGHT_DRILLDOWN_ENABLED=True
+CACHE_ENABLED=True
+VECTOR_DB_PATH=data/vector_db
+SEMANTIC_LAYER_PATH=semantic_layer/loan_analytics
+
+# ── Authentication ───────────────────────────────────────
+SSO_ENABLED=False
+SSO_TYPE=legacy                             # oauth2_oidc | saml | proxy | legacy
+# SSO_AUTHORITY=
+# SSO_CLIENT_ID=
+# SSO_CLIENT_SECRET=
+
+# ── Conversation Memory ──────────────────────────────────
+MEMORY_MAX_HISTORY=10
+MEMORY_SESSION_TIMEOUT_HOURS=24
+```
 
 ---
 
-## Quick Reference
+## Getting Started
 
-### Essential Commands
+### Backend
 
 ```bash
-# Backend setup
 cd backend
+
+# Create virtual environment
 python -m venv venv
-venv\Scripts\activate  # Windows
+venv\Scripts\activate        # Windows
+# source venv/bin/activate   # Linux/macOS
+
+# Install dependencies
 pip install -r requirements.txt
 
-# Initialize database
-python scripts/init_db.py
+# Seed initial users
+python scripts/seed_users.py
 
-# Build knowledge base
+# Build vector knowledge base
 python scripts/build_knowledge_base.py
 
-# Run backend
-uvicorn app.main:app --reload
+# Start the server
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+```
 
-# Frontend setup
+API docs available at: `http://localhost:8000/api/docs`
+
+### Frontend
+
+```bash
 cd frontend
+
+# Install dependencies
 npm install
+
+# Start dev server (proxies API to localhost:8000)
 npm run dev
 ```
 
-### Useful URLs
+App available at: `http://localhost:3000`
 
-- Frontend: `http://localhost:5173`
-- Backend API: `http://localhost:8000`
-- API Docs: `http://localhost:8000/docs`
-- Health Check: `http://localhost:8000/health`
+### Database Setup
+
+Restore the included `loans_db.bak` to your SQL Server instance. This contains the star-schema data warehouse with dimension and fact tables for loan analytics.
 
 ---
 
-**Licensing**: Proprietary – internal project.
+## Docker
+
+### Backend
+
+```bash
+cd backend
+docker build -t genai-ccm-backend .
+docker run -p 8000:8000 --env-file .env genai-ccm-backend
+```
+
+### Frontend
+
+```bash
+cd frontend
+docker build -t genai-ccm-frontend .
+docker run -p 80:80 genai-ccm-frontend
+```
+
+The entrypoint script automatically seeds users and builds the vector knowledge base on first run.
+
+---
+
+## API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/health` | Health check |
+| `POST` | `/api/auth/login` | User login |
+| `POST` | `/api/auth/users` | Create user |
+| `GET` | `/api/auth/users` | List users |
+| `GET` | `/api/auth/users/{id}` | Get user by ID |
+| `POST` | `/api/chat/ask` | Main chat — natural language query |
+| `POST` | `/api/reports/send-approval` | Submit report for approval |
+| `POST` | `/api/reports/schedule` | Schedule recurring report |
+| `GET` | `/api/reports/schedules` | List scheduled reports |
+| `GET` | `/api/reports/approvers` | List available approvers |
+| `GET` | `/api/reports/approvals` | List approval requests |
+
+---
+
+## Data Warehouse Schema
+
+The database follows a **star schema** with:
+
+**Dimension Tables:** `DIM_CUSTOMER`, `DIM_LOAN_ACCOUNT`, `DIM_PRODUCT`, `DIM_BRANCH`, `DIM_CHANNEL`, `DIM_DATE`, `DIM_REGULATORY_CLASSIFICATION`, `DIM_CUSTOMER_CREDIT_PROFILE`, `DIM_COLLATERAL_TYPE`
+
+**Fact Tables:** `FACT_LOAN_DAILY_SNAPSHOT`, `FACT_LOAN_APPLICATION`, `FACT_DPD_HISTORY`, `FACT_NPA_EVENT`, `FACT_PROVISIONING_SNAPSHOT`, `FACT_PAYMENT_TRANSACTION`, `FACT_COLLECTION_ACTIVITY`, `FACT_PROMISE_TO_PAY`, `FACT_LTV_SNAPSHOT`, `FACT_WRITE_OFF_EVENT`, `FACT_SETTLEMENT_EVENT`, `FACT_RECOVERY_TRANSACTION`, `FACT_CAM_RISK_SCORE`, `FACT_APPLICATION_DECISION`, `FACT_INTEREST_ACCRUAL_SNAPSHOT`, `FACT_COLLATERAL_VALUATION_SNAPSHOT`, `FACT_GL_LOAN_BALANCE_SNAPSHOT`, `FACT_CUSTOMER_EXPOSURE_SNAPSHOT`, `FACT_REPAYMENT_SCHEDULE`, `FACT_COLLATERAL_MASTER`
+
+All dimension tables use **SCD Type 2** with `is_current` flags.
+
+---
+
+## Semantic Layer
+
+The YAML-based semantic layer under `backend/semantic_layer/loan_analytics/` provides:
+
+- **Certified KPIs** — GNPA%, NNPA%, Provision Coverage Ratio, Approval Rate, Delinquency Rate, and 11 more
+- **Dimensions** — Branch, Channel, Customer, Product, Time, Credit Profile, Regulatory Classification, etc.
+- **Metrics** — Organized by domain: collateral, collections, delinquency, origination, provisioning, risk, servicing
+- **Glossary** — 25+ banking terms with definitions and synonyms
+- **Query Templates** — Reusable SQL patterns for common analytics
+- **Validation Rules** — Ensures correct SQL generation (e.g., required joins, filters)
+- **Access Control** — Role-based data access policies
+
+---
+
+## Utility Scripts
+
+| Script | Purpose |
+|---|---|
+| `scripts/seed_users.py` | Seed initial users into the database |
+| `scripts/build_knowledge_base.py` | Build ChromaDB vector knowledge base from schema |
+| `scripts/create_conversation_history_table.py` | Create conversation history table |
+| `scripts/reset_passwords.py` | Reset user passwords |
+| `scripts/test_gemini.py` | Test Gemini LLM connectivity |
+
+---
+
+## License
+
+Proprietary — Internal use only.

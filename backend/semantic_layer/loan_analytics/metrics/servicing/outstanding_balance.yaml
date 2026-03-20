@@ -1,0 +1,36 @@
+# Metric: Outstanding Balance
+name: outstanding_balance
+id: metric_loan_003
+version: "1.0.0"
+category: servicing
+
+definition: "Total principal balance remaining across all active loans"
+formula: "SUM(principal_outstanding)"
+
+data_type: decimal
+unit: currency
+grain: daily_snapshot
+
+# Source mapping
+source_table: FACT_LOAN_DAILY_SNAPSHOT
+source_column: principal_outstanding
+
+dimensions:
+  - loan_account_id
+  - loan_type
+  - branch_name
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - loan_status
+
+# Governance
+certified: true
+owner: Finance & Servicing Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total outstanding balance today?"
+  - "Show outstanding balance by loan type"

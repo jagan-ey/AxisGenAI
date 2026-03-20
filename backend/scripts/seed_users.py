@@ -15,8 +15,10 @@ from datetime import datetime
 
 def seed_users():
     """Seed initial users"""
-    # Create tables if they don't exist
+    # Get engine instance
     engine = get_engine()
+    
+    # Create tables if they don't exist
     Base.metadata.create_all(bind=engine)
     
     db = next(get_db())
@@ -78,23 +80,20 @@ def seed_users():
         ).first()
         
         if existing:
-            # Update existing user with password if it doesn't have one or is placeholder
-            if not existing.PASSWORD_HASH or existing.PASSWORD_HASH == '$2b$12$DEFAULT_HASH_PLACEHOLDER':
-                try:
-                    existing.PASSWORD_HASH = hash_password(password)
-                    existing.FULL_NAME = user_data["full_name"]
-                    existing.ROLE = user_data["role"]
-                    existing.DEPARTMENT = user_data["department"]
-                    existing.IS_ACTIVE = True
-                    db.commit()
-                    print(f"🔄 Updated user: {user_data['username']} ({user_data['role']})")
-                    updated_count += 1
-                except Exception as e:
-                    print(f"❌ Error updating user {user_data['username']}: {str(e)}")
-                    db.rollback()
-                    skipped_count += 1
-            else:
-                print(f"⏭️  User '{user_data['username']}' already exists with password, skipping...")
+            # Update existing user - FORCE password reset to fix authentication issues
+            try:
+                existing.PASSWORD_HASH = hash_password(password)
+                existing.FULL_NAME = user_data["full_name"]
+                existing.ROLE = user_data["role"]
+                existing.DEPARTMENT = user_data["department"]
+                existing.IS_ACTIVE = True
+                existing.UPDATED_DATE = datetime.now()
+                db.commit()
+                print(f"🔄 Updated user: {user_data['username']} ({user_data['role']}) - Password reset")
+                updated_count += 1
+            except Exception as e:
+                print(f"❌ Error updating user {user_data['username']}: {str(e)}")
+                db.rollback()
                 skipped_count += 1
             continue
         

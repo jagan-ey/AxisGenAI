@@ -1,0 +1,124 @@
+# Delinquency Metrics — DPD History and NPA Events
+
+# ── DPD Distribution ────────────────────────────────────────────────────────
+name: dpd_distribution
+id: metric_loan_011
+version: "1.0.0"
+category: delinquency
+
+definition: "Distribution of loans by days past due (DPD) bucket"
+formula: "COUNT(DISTINCT loan_account_id)"
+
+data_type: integer
+unit: accounts
+grain: daily_snapshot
+
+source_table: FACT_DPD_HISTORY
+source_column: loan_account_id
+
+dimensions:
+  - loan_account_id
+  - bucket
+  - stage
+  - classification_name
+  - branch_name
+  - product_name
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - bucket
+  - stage
+
+certified: true
+owner: Risk & Collections Team
+effective_from: "2024-01-01"
+deprecated: false
+
+notes:
+  - "Standard DPD buckets: 0, 1-30, 31-60, 61-90, 91-180, 180+"
+  - "Stage mapping: Stage 1 (0-30 DPD), Stage 2 (31-90 DPD), Stage 3 (90+ DPD)"
+
+example_queries:
+  - "What is the DPD distribution as of today?"
+  - "How many loans are in the 90+ DPD bucket?"
+  - "Show DPD trends over the last 6 months"
+  - "What is the bucket-wise loan count by branch?"
+
+---
+# ── Average DPD ─────────────────────────────────────────────────────────────
+name: average_dpd
+id: metric_loan_012
+version: "1.0.0"
+category: delinquency
+
+definition: "Average days past due across all delinquent loans"
+formula: "AVG(dpd)"
+
+data_type: decimal
+unit: days
+grain: daily_snapshot
+
+source_table: FACT_DPD_HISTORY
+source_column: dpd
+
+dimensions:
+  - product_name
+  - branch_region
+  - risk_segment
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - branch_region
+
+certified: true
+owner: Risk Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the average DPD by branch?"
+  - "Show average DPD trend by product"
+
+---
+# ── NPA Count ───────────────────────────────────────────────────────────────
+name: npa_count
+id: metric_loan_013
+version: "1.0.0"
+category: delinquency
+
+definition: "Number of NPA classification change events (upgrades and downgrades)"
+formula: "COUNT(fact_npa_event_id)"
+
+data_type: integer
+unit: events
+grain: event
+
+source_table: FACT_NPA_EVENT
+source_column: fact_npa_event_id
+
+dimensions:
+  - loan_account_id
+  - from_classification_id
+  - to_classification_id
+  - event_date
+  - snapshot_date
+
+allowed_filters:
+  - event_date
+  - snapshot_date
+
+certified: true
+owner: Risk Team
+effective_from: "2024-01-01"
+deprecated: false
+
+notes:
+  - "Use to_classification_id to filter for downgrades to NPA"
+  - "Compare from vs to classification to identify slippage direction"
+
+example_queries:
+  - "How many loans slipped to NPA this quarter?"
+  - "Show NPA migration trends month-over-month"
+  - "What is the NPA inflow vs outflow?"

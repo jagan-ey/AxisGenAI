@@ -5,7 +5,7 @@ Specialized LLM agent that generates a SQL Server SELECT query for report/data q
 using ONLY the 8 BIU Star Schema tables. It does not execute SQL.
 """
 
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Set, Tuple, List
 import logging
 import re
 import json
@@ -26,28 +26,32 @@ class SQLMakerAgent:
         self._knowledge_base = None  # Lazy initialization - only create when needed
         self._initialized = False
         self._prompt_loader = get_prompt_loader()
+        self._column_cache: Dict[str, Set[str]] = {}  # {TABLE_NAME: {col1, col2, ...}}
+        self._column_cache_loaded = False
 
     def _ensure_initialized(self):
         if self._initialized:
             return
         try:
-            from langchain_openai import AzureChatOpenAI
+            from app.core.llm_factory import get_llm
 
-            self._llm = AzureChatOpenAI(
-                azure_endpoint=settings.AZURE_ENDPOINT,
-                api_key=settings.OPENAI_API_KEY,
-                api_version=settings.AZURE_API_VERSION,
-                deployment_name=settings.AZURE_DEPLOYMENT_NAME,
-                temperature=0.0,
-            )
+            self._llm = get_llm(temperature=0.0)
             self._initialized = True
         except Exception as e:
             _logger.error(f"Failed to initialize SQLMaker LLM: {e}")
             self._llm = None
             self._initialized = True
 
-    def generate_sql(self, question: str, previous_sql_query: Optional[str] = None) -> Dict[str, Any]:
+    async def generate_sql(self, question: str, previous_sql_query: Optional[str] = None, conversation_history: Optional[str] = None, semantic_context=None, followup_answers: Optional[dict] = None) -> Dict[str, Any]:
         """
+        Generate SQL query from natural language question.
+        
+        Args:
+            question: The natural language question
+            previous_sql_query: Previous SQL query for context (can be used for modifications)
+            conversation_history: Formatted conversation history for additional context
+            semantic_context: SemanticContext from SemanticLayerService (Tier 2 resolver)
+            
         Returns:
           { success: True, sql_query: str }
           { success: False, error: str, sql_query: Optional[str] }
@@ -122,7 +126,7 @@ class SQLMakerAgent:
                     question=question,
                     table_names=mentioned_tables if mentioned_tables else None,
                     knowledge_types=['column_definition', 'table_schema', 'data_patterns', 'business_rule'],
-                    max_results=10,  # Get top 10 most relevant chunks
+                    max_results=15,  # Increased from 10 for better table/synonym discovery
                     min_relevance_score=None  # Return all results, sorted by relevance
                 )
         except Exception as e:
@@ -134,7 +138,11 @@ class SQLMakerAgent:
 
         # Use LLM to intelligently decide if previous SQL should be reused
         should_reuse_previous_sql = False
-        if previous_sql_query and previous_sql_query.strip():
+        if followup_answers and previous_sql_query and previous_sql_query.strip():
+            # Follow-up clarifications always refine the existing SQL — skip the LLM decision
+            should_reuse_previous_sql = True
+            _logger.info("SQLMaker: follow-up answers present — forcing SQL reuse/modification")
+        elif previous_sql_query and previous_sql_query.strip():
             # Ask LLM to decide if the previous SQL is related to the new question
             try:
                 from langchain_core.messages import SystemMessage, HumanMessage
@@ -146,7 +154,7 @@ class SQLMakerAgent:
                     "new_question": question
                 }, ensure_ascii=False)
                 
-                decision_resp = self._llm.invoke([
+                decision_resp = await self._llm.ainvoke([
                     SystemMessage(content=decision_prompt),
                     HumanMessage(content=decision_input)
                 ])
@@ -226,8 +234,8 @@ class SQLMakerAgent:
                         if table not in likely_tables:
                             likely_tables.append(table)
             
-            # Limit to 3 tables max to avoid token bloat
-            likely_tables = likely_tables[:3]
+            # Limit to 10 tables max (increased from 3 to cover complex join scenarios)
+            likely_tables = likely_tables[:10]
             
             # Get column information for tables identified from domain knowledge
             if likely_tables:
@@ -260,44 +268,192 @@ class SQLMakerAgent:
         except Exception as e:
             _logger.warning(f"SQLMaker could not get actual column information: {e}")
         
+        # Add conversation history context if available
+        conversation_context_section = ""
+        if conversation_history:
+            conversation_context_section = (
+                f"\n{'='*80}\n"
+                f"CONVERSATION HISTORY (for context and understanding follow-up questions):\n"
+                f"{'='*80}\n"
+                f"{conversation_history[:2000]}\n"
+                f"{'='*80}\n"
+                f"\nUse this conversation history to understand the context of the current question.\n"
+                f"If the user refers to 'that', 'those', 'the same', etc., they likely refer to entities from the conversation.\n\n"
+            )
+        
+        # Build semantic layer section from Tier 2 resolver (deterministic, YAML-based)
+        semantic_layer_section = ""
+        if semantic_context:
+            try:
+                universal_rules = getattr(semantic_context, 'universal_rules', '')
+                resolved_context = semantic_context.to_prompt_section(
+                    max_chars=settings.SEMANTIC_LAYER_MAX_CONTEXT_CHARS
+                )
+                
+                parts = []
+                if universal_rules:
+                    parts.append(
+                        f"\n{'='*80}\n"
+                        f"{universal_rules}\n"
+                        f"{'='*80}\n"
+                    )
+                if resolved_context:
+                    parts.append(
+                        f"\n{'='*80}\n"
+                        f"SEMANTIC LAYER CONTEXT (use these certified definitions and formulas):\n"
+                        f"{'='*80}\n"
+                        f"{resolved_context}\n"
+                        f"{'='*80}\n"
+                    )
+                semantic_layer_section = "\n".join(parts)
+                _logger.info(
+                    f"SQLMaker: Injected semantic layer section ({len(semantic_layer_section)} chars) "
+                    f"with {len(semantic_context.metrics)} metrics, {len(semantic_context.joins)} joins"
+                )
+            except Exception as e:
+                _logger.warning(f"Failed to build semantic layer section: {e}")
+        
         schema_context = schema_info or ""
         user_prompt = self._prompt_loader.get_prompt(
             "sql_maker",
             "user_prompt_template",
             question=question,
             previous_sql_section=previous_sql_section,
+            semantic_layer_section=semantic_layer_section,
             domain_knowledge_section=domain_knowledge_section,
             actual_tables_section=actual_tables_section,
             actual_columns_section=actual_columns_section,
-            schema_context=schema_context[:5000]
+            schema_context=schema_context[:15000],  # Increased from 5000 to cover full schema
+            conversation_context_section=conversation_context_section  # Add conversation history
         )
+
+        # Inject physical column rules (hard constraints on which columns exist on which tables)
+        try:
+            physical_rules = self._prompt_loader.get_prompt("sql_maker", "physical_column_rules")
+            if physical_rules:
+                user_prompt += (
+                    f"\n{'='*80}\n"
+                    f"{physical_rules}\n"
+                    f"{'='*80}\n"
+                )
+                _logger.info(f"SQLMaker: Injected physical_column_rules ({len(physical_rules)} chars)")
+        except Exception as e:
+            _logger.debug(f"Could not load physical_column_rules: {e}")
+
+        # Inject follow-up clarifications as a clearly formatted instruction block
+        if followup_answers:
+            lines = [f"\n{'='*80}", "USER CLARIFICATIONS (apply ALL of these to the SQL):", "="*80]
+            for q, a in followup_answers.items():
+                lines.append(f"  • {q}")
+                lines.append(f"    → Answer: {a}")
+            lines.append("="*80)
+            lines.append("CRITICAL: The SQL MUST incorporate every clarification above exactly.")
+            user_prompt += "\n".join(lines) + "\n"
+            _logger.info(f"SQLMaker: Injected {len(followup_answers)} follow-up clarification(s)")
 
         from langchain_core.messages import SystemMessage, HumanMessage
 
         # Pass 1: draft SQL
-        resp = self._llm.invoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)])
+        resp = await self._llm.ainvoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)])
         raw = resp.content if hasattr(resp, "content") else str(resp)
         sql1 = self._clean_and_extract(raw)
+        
+        # Apply deterministic column fixes BEFORE validation (catches known hallucinations cheaply)
+        sql1, det_changes1 = self._apply_deterministic_column_fixes(sql1)
+        if det_changes1:
+            _logger.info(f"SQLMaker Pass 1 deterministic fixes: {det_changes1}")
+        
+        # Extract token usage from first response
+        token_usage = self._extract_token_usage(resp)
 
-        ok1, reason1 = self._validate_candidate(sql1)
-        if ok1:
-            return {"success": True, "sql_query": sql1, "attempt": 1}
+        # If deterministic fixes flagged NEEDS_JOIN, go straight to repair with explicit info
+        needs_join = [c for c in det_changes1 if c.startswith("NEEDS_JOIN:")]
+        if needs_join:
+            reason1 = "; ".join(needs_join)
+        else:
+            ok1, reason1 = self._validate_candidate(sql1)
+            if ok1:
+                return {"success": True, "sql_query": sql1, "attempt": 1, "token_usage": token_usage}
 
         # Pass 2: self-repair using validation feedback (still no explanations; SQL only)
         repair_prompt = self._build_repair_prompt(question, schema_info, sql1, reason1, actual_tables, actual_columns_section)
-        resp2 = self._llm.invoke([SystemMessage(content=system_prompt), HumanMessage(content=repair_prompt)])
+        # Re-inject follow-up clarifications so the repair pass also respects them
+        if followup_answers:
+            _lines = [f"\n{'='*80}", "USER CLARIFICATIONS (still apply ALL of these):", "="*80]
+            for q, a in followup_answers.items():
+                _lines.append(f"  \u2022 {q}")
+                _lines.append(f"    \u2192 Answer: {a}")
+            _lines.append("="*80)
+            repair_prompt += "\n".join(_lines) + "\n"
+        resp2 = await self._llm.ainvoke([SystemMessage(content=system_prompt), HumanMessage(content=repair_prompt)])
         raw2 = resp2.content if hasattr(resp2, "content") else str(resp2)
         sql2 = self._clean_and_extract(raw2)
+        
+        # Apply deterministic fixes to Pass 2 as well
+        sql2, det_changes2 = self._apply_deterministic_column_fixes(sql2)
+        if det_changes2:
+            _logger.info(f"SQLMaker Pass 2 deterministic fixes: {det_changes2}")
+        
+        # Combine token usage from both attempts
+        token_usage2 = self._extract_token_usage(resp2)
+        combined_tokens = self._combine_token_usage(token_usage, token_usage2)
 
         ok2, reason2 = self._validate_candidate(sql2)
         if ok2:
-            return {"success": True, "sql_query": sql2, "attempt": 2}
+            return {"success": True, "sql_query": sql2, "attempt": 2, "token_usage": combined_tokens}
 
         # Still failed after repair
         return {
             "success": False,
             "error": f"SQLMaker could not generate a valid SQL query (attempt1: {reason1}; attempt2: {reason2}).",
             "sql_query": sql2 or sql1 or None,
+            "token_usage": combined_tokens
+        }
+    
+    def _extract_token_usage(self, response) -> Dict[str, Any]:
+        """Extract token usage from LLM response."""
+        try:
+            if hasattr(response, 'response_metadata'):
+                metadata = response.response_metadata
+                if 'token_usage' in metadata:
+                    usage = metadata['token_usage']
+                    return {
+                        "prompt_tokens": usage.get('prompt_tokens'),
+                        "completion_tokens": usage.get('completion_tokens'),
+                        "total_tokens": usage.get('total_tokens')
+                    }
+                if 'usage' in metadata:
+                    usage = metadata['usage']
+                    return {
+                        "prompt_tokens": usage.get('prompt_tokens'),
+                        "completion_tokens": usage.get('completion_tokens'),
+                        "total_tokens": usage.get('total_tokens')
+                    }
+            
+            if hasattr(response, 'usage_metadata') and response.usage_metadata:
+                usage = response.usage_metadata
+                return {
+                    "prompt_tokens": usage.get('input_tokens') or usage.get('prompt_tokens'),
+                    "completion_tokens": usage.get('output_tokens') or usage.get('completion_tokens'),
+                    "total_tokens": usage.get('total_tokens')
+                }
+            
+            return {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+        except Exception as e:
+            _logger.debug(f"Could not extract token usage: {e}")
+            return {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+    
+    def _combine_token_usage(self, usage1: Dict[str, Any], usage2: Dict[str, Any]) -> Dict[str, Any]:
+        """Combine token usage from multiple LLM calls."""
+        def safe_add(a, b):
+            if a is None and b is None:
+                return None
+            return (a or 0) + (b or 0)
+        
+        return {
+            "prompt_tokens": safe_add(usage1.get("prompt_tokens"), usage2.get("prompt_tokens")),
+            "completion_tokens": safe_add(usage1.get("completion_tokens"), usage2.get("completion_tokens")),
+            "total_tokens": safe_add(usage1.get("total_tokens"), usage2.get("total_tokens"))
         }
 
     def _clean_and_extract(self, raw_text: str) -> str:
@@ -305,7 +461,142 @@ class SQLMakerAgent:
         sql = self._schema_provider._clean_sql_string(sql) if hasattr(self._schema_provider, "_clean_sql_string") else sql
         return sql.strip()
 
-    def _validate_candidate(self, sql: str) -> (bool, str):
+    # ── Shared deterministic column-fix logic (mirrors SQLValidatorAgent) ──
+    # Import the canonical fix dict from the validator so both agents stay in sync.
+    @staticmethod
+    def _get_deterministic_fixes() -> dict:
+        """Return the canonical deterministic column-fix dictionary."""
+        try:
+            from app.services.sql_validator_agent import SQLValidatorAgent
+            return SQLValidatorAgent._DETERMINISTIC_COLUMN_FIXES
+        except Exception:
+            return {}
+
+    def _apply_deterministic_column_fixes(self, sql: str) -> Tuple[str, List[str]]:
+        """
+        Apply deterministic column-name fixes before validation.
+        Lightweight version that handles simple column swaps.
+        Returns (fixed_sql, list_of_changes).
+        """
+        fixes = self._get_deterministic_fixes()
+        if not fixes:
+            return sql, []
+
+        # Build alias → table mapping from the SQL
+        alias_pattern = re.compile(
+            r"\b(?:FROM|JOIN)\s+(?:\[?dbo\]?\.)?\[?(\w+)\]?\s+(?:AS\s+)?(\w+)",
+            re.IGNORECASE,
+        )
+        aliases: Dict[str, str] = {}
+        for match in alias_pattern.finditer(sql):
+            table = match.group(1)
+            alias = match.group(2)
+            skip = {"AS", "ON", "WHERE", "AND", "OR", "SET", "SELECT",
+                    "LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "FULL"}
+            if alias and alias.upper() not in skip:
+                aliases[alias] = table
+
+        changes: List[str] = []
+        fixed_sql = sql
+
+        for (target_table, wrong_col), correct_col in fixes.items():
+            refs = [target_table]
+            for alias, tbl in aliases.items():
+                if tbl.upper() == target_table.upper():
+                    refs.append(alias)
+
+            for ref in refs:
+                pattern = re.compile(
+                    rf"\b{re.escape(ref)}\.{re.escape(wrong_col)}\b",
+                    re.IGNORECASE,
+                )
+                if pattern.search(fixed_sql):
+                    if correct_col is None:
+                        changes.append(
+                            f"NEEDS_JOIN: {ref}.{wrong_col} does not exist on {target_table}. "
+                            f"Column '{wrong_col}' likely belongs on a DIM_ table — use a JOIN."
+                        )
+                    else:
+                        fixed_sql = pattern.sub(f"{ref}.{correct_col}", fixed_sql)
+                        changes.append(f"{ref}.{wrong_col} → {ref}.{correct_col}")
+
+        if changes:
+            _logger.info(f"SQLMaker deterministic fixes: {changes}")
+        return fixed_sql, changes
+
+    # ── Pre-execution column validation against INFORMATION_SCHEMA ──
+    def _load_column_cache(self):
+        """Load all table→columns from INFORMATION_SCHEMA once, cache for instance lifetime."""
+        if self._column_cache_loaded:
+            return
+        try:
+            from app.core.database import get_kb_engine
+            from sqlalchemy import text
+            engine = get_kb_engine()
+            query = text("""
+                SELECT TABLE_NAME, COLUMN_NAME
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = 'dbo'
+                ORDER BY TABLE_NAME, ORDINAL_POSITION
+            """)
+            with engine.connect() as conn:
+                rows = conn.execute(query).fetchall()
+                for table_name, col_name in rows:
+                    key = table_name.upper()
+                    if key not in self._column_cache:
+                        self._column_cache[key] = set()
+                    self._column_cache[key].add(col_name.upper())
+            self._column_cache_loaded = True
+            _logger.info(f"SQLMaker: Column cache loaded — {len(self._column_cache)} tables")
+        except Exception as e:
+            _logger.warning(f"SQLMaker: Could not load column cache: {e}")
+            self._column_cache_loaded = True  # Don't retry on every call
+
+    def _check_columns_against_schema(self, sql: str) -> Optional[str]:
+        """
+        Parse table.column references from SQL and cross-check against cached schema.
+        Returns None if all columns are valid, or an error string listing invalid ones.
+        """
+        self._load_column_cache()
+        if not self._column_cache:
+            return None  # Can't validate without cache — skip
+
+        # Build alias → table mapping
+        alias_pattern = re.compile(
+            r"\b(?:FROM|JOIN)\s+(?:\[?dbo\]?\.)?\[?(\w+)\]?\s+(?:AS\s+)?(\w+)",
+            re.IGNORECASE,
+        )
+        aliases: Dict[str, str] = {}
+        for match in alias_pattern.finditer(sql):
+            table = match.group(1)
+            alias = match.group(2)
+            skip = {"AS", "ON", "WHERE", "AND", "OR", "SET", "SELECT",
+                    "LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "FULL"}
+            if alias and alias.upper() not in skip:
+                aliases[alias.upper()] = table.upper()
+
+        # Extract all prefix.column references
+        col_pattern = re.compile(r"(\w+)\.(\w+)")
+        invalid = []
+        for match in col_pattern.finditer(sql):
+            prefix = match.group(1).upper()
+            col = match.group(2).upper()
+            # Skip numeric decimals
+            if prefix.isdigit():
+                continue
+            # Resolve alias to table
+            table = aliases.get(prefix, prefix)
+            # Skip if table not in cache (could be a CTE or sub-select alias)
+            if table not in self._column_cache:
+                continue
+            if col not in self._column_cache[table]:
+                invalid.append(f"{table}.{col}")
+
+        if invalid:
+            return f"invalid_columns: {', '.join(sorted(set(invalid)))}"
+        return None
+
+    def _validate_candidate(self, sql: str) -> Tuple[bool, str]:
         if not sql:
             return False, "empty_sql"
         # Prefer the same validator used elsewhere (blocks unsafe ops, requires SELECT)
@@ -319,6 +610,11 @@ class SQLMakerAgent:
             return False, "contains_backticks"
         if "```" in sql:
             return False, "contains_fences"
+        # Pre-execution column validation against real schema
+        col_error = self._check_columns_against_schema(sql)
+        if col_error:
+            _logger.warning(f"SQLMaker pre-exec column check failed: {col_error}")
+            return False, col_error
         return True, "ok"
 
     def _build_repair_prompt(self, question: str, schema_info: str, bad_sql: str, failure_reason: str, actual_tables: list = None, actual_columns_section: str = "") -> str:
@@ -403,7 +699,7 @@ class SQLMakerAgent:
             except Exception as e:
                 _logger.debug(f"Could not get column info for repair: {e}")
         
-        return self._prompt_loader.get_prompt(
+        repair_prompt = self._prompt_loader.get_prompt(
             "sql_maker",
             "repair_prompt_template",
             question=question,
@@ -414,6 +710,16 @@ class SQLMakerAgent:
             bad_sql=bad_sql,
             failure_reason=failure_reason
         )
+        
+        # Inject physical column rules into repair prompt too
+        try:
+            physical_rules = self._prompt_loader.get_prompt("sql_maker", "physical_column_rules")
+            if physical_rules:
+                repair_prompt += f"\n\n{physical_rules}\n"
+        except Exception:
+            pass
+        
+        return repair_prompt
 
     def _extract_sql(self, text: str) -> str:
         if not text:

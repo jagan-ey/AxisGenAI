@@ -1,0 +1,244 @@
+# ════════════════════════════════════════════════════════════════════════════
+# Query Templates — Loan Analytics Domain
+# Pre-built SQL patterns for common questions. SemanticLayerService matches
+# user intent to these templates for deterministic, verified SQL generation.
+# ════════════════════════════════════════════════════════════════════════════
+
+query_templates:
+
+  # ── Portfolio Summary ──────────────────────────────────────────────────────
+  - name: portfolio_summary
+    description: Overall portfolio snapshot — total accounts, AUM, avg balance
+    intent_keywords: [portfolio summary, portfolio overview, book summary, total portfolio, how many loans]
+    sql_template: >
+      SELECT
+        COUNT(DISTINCT s.dim_loan_account_id) AS total_active_accounts,
+        SUM(s.outstanding_principal) AS total_outstanding_principal,
+        SUM(s.outstanding_balance) AS total_outstanding_balance,
+        AVG(s.outstanding_principal) AS avg_principal_per_account
+      FROM FACT_LOAN_DAILY_SNAPSHOT s
+      WHERE s.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LOAN_DAILY_SNAPSHOT)
+    supports_dimensions: [product, branch, customer_segment]
+    dimension_join_hint: >
+      For product: JOIN DIM_PRODUCT p ON s.dim_product_id = p.dim_product_id AND p.is_current = 1, GROUP BY p.product_name.
+      For branch: JOIN DIM_BRANCH b ON s.dim_branch_id = b.dim_branch_id AND b.is_current = 1, GROUP BY b.branch_name.
+
+  # ── Application & Origination ──────────────────────────────────────────────
+  - name: application_count_by_status
+    description: Count of applications grouped by status
+    intent_keywords: [application status, applications by status, how many approved, how many rejected, application breakdown]
+    sql_template: >
+      SELECT
+        application_status,
+        COUNT(*) AS application_count,
+        SUM(applied_amount) AS total_applied_amount
+      FROM FACT_LOAN_APPLICATION
+      GROUP BY application_status
+      ORDER BY application_count DESC
+
+  - name: approval_rate_by_dimension
+    description: Approval rate with dimensional breakdown
+    intent_keywords: [approval rate by, approval rate per, sanction rate by]
+    sql_template: >
+      SELECT
+        {dimension_column} AS dimension_value,
+        COUNT(*) AS total_applications,
+        COUNT(CASE WHEN a.application_status = 'APPROVED' THEN 1 END) AS approved_count,
+        COUNT(CASE WHEN a.application_status = 'APPROVED' THEN 1 END) * 100.0 / NULLIF(COUNT(*), 0) AS approval_rate_pct
+      FROM FACT_LOAN_APPLICATION a
+      {dimension_join}
+      GROUP BY {dimension_column}
+      ORDER BY approval_rate_pct DESC
+
+  - name: monthly_disbursement_trend
+    description: Monthly trend of disbursed loans
+    intent_keywords: [disbursement trend, monthly disbursement, disbursement over time, disbursement by month]
+    sql_template: >
+      SELECT
+        FORMAT(application_date, 'yyyy-MM') AS month,
+        COUNT(*) AS disbursed_count,
+        SUM(applied_amount) AS disbursed_amount
+      FROM FACT_LOAN_APPLICATION
+      WHERE application_status = 'DISBURSED'
+      GROUP BY FORMAT(application_date, 'yyyy-MM')
+      ORDER BY month
+
+  # ── DPD / Delinquency ─────────────────────────────────────────────────────
+  - name: dpd_bucket_distribution
+    description: Distribution of loans across DPD buckets
+    intent_keywords: [DPD distribution, delinquency distribution, aging analysis, DPD bucket, overdue buckets, bucket wise]
+    sql_template: >
+      SELECT
+        dpd_bucket,
+        COUNT(DISTINCT dim_loan_account_id) AS account_count,
+        SUM(outstanding_balance) AS total_outstanding
+      FROM FACT_DPD_HISTORY d
+      JOIN FACT_LOAN_DAILY_SNAPSHOT s 
+        ON d.dim_loan_account_id = s.dim_loan_account_id 
+        AND d.snapshot_date = s.snapshot_date
+      WHERE d.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_DPD_HISTORY)
+      GROUP BY dpd_bucket
+      ORDER BY 
+        CASE dpd_bucket 
+          WHEN 'Current' THEN 0 
+          WHEN '1-30' THEN 1 
+          WHEN '31-60' THEN 2 
+          WHEN '61-90' THEN 3 
+          WHEN '91-180' THEN 4 
+          WHEN '181-360' THEN 5 
+          WHEN '360+' THEN 6 
+        END
+
+  - name: delinquency_rate_trend
+    description: Monthly trend of delinquency rate
+    intent_keywords: [delinquency trend, DPD trend, overdue trend, delinquency over time]
+    sql_template: >
+      SELECT
+        FORMAT(snapshot_date, 'yyyy-MM') AS month,
+        COUNT(CASE WHEN dpd_days > 0 THEN 1 END) * 100.0 / NULLIF(COUNT(*), 0) AS delinquency_rate_pct,
+        COUNT(CASE WHEN dpd_days > 90 THEN 1 END) * 100.0 / NULLIF(COUNT(*), 0) AS npa_rate_pct
+      FROM FACT_DPD_HISTORY
+      GROUP BY FORMAT(snapshot_date, 'yyyy-MM')
+      ORDER BY month
+
+  # ── NPA Analysis ───────────────────────────────────────────────────────────
+  - name: npa_summary
+    description: NPA summary by classification category
+    intent_keywords: [NPA summary, NPA breakdown, NPA by classification, NPA categories, asset classification]
+    sql_template: >
+      SELECT
+        rc.asset_classification,
+        COUNT(DISTINCT s.dim_loan_account_id) AS account_count,
+        SUM(s.outstanding_principal) AS total_principal,
+        SUM(s.outstanding_balance) AS total_outstanding
+      FROM FACT_LOAN_DAILY_SNAPSHOT s
+      JOIN DIM_REGULATORY_CLASSIFICATION rc 
+        ON s.dim_regulatory_classification_id = rc.dim_regulatory_classification_id
+      WHERE s.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LOAN_DAILY_SNAPSHOT)
+        AND rc.asset_classification IN ('Substandard', 'Doubtful', 'Loss')
+      GROUP BY rc.asset_classification
+
+  - name: npa_movement
+    description: NPA flow — slippages, upgrades and transitions
+    intent_keywords: [NPA movement, NPA flow, slippage, NPA transition, NPA migration, upgrade]
+    sql_template: >
+      SELECT
+        event_type,
+        rc_from.asset_classification AS from_classification,
+        rc_to.asset_classification AS to_classification,
+        COUNT(*) AS event_count,
+        SUM(outstanding_at_event) AS total_amount
+      FROM FACT_NPA_EVENT n
+      LEFT JOIN DIM_REGULATORY_CLASSIFICATION rc_from 
+        ON n.from_classification_id = rc_from.dim_regulatory_classification_id
+      LEFT JOIN DIM_REGULATORY_CLASSIFICATION rc_to 
+        ON n.to_classification_id = rc_to.dim_regulatory_classification_id
+      GROUP BY event_type, rc_from.asset_classification, rc_to.asset_classification
+      ORDER BY event_count DESC
+
+  # ── Collection Performance ─────────────────────────────────────────────────
+  - name: collection_efficiency_by_collector
+    description: Collection efficiency per collector/agent
+    intent_keywords: [collector performance, collection by collector, agent performance, collector efficiency]
+    sql_template: >
+      SELECT
+        c.collector_name,
+        COUNT(DISTINCT ca.dim_loan_account_id) AS accounts_handled,
+        SUM(ca.amount_collected) AS total_collected,
+        SUM(ca.amount_due) AS total_demanded,
+        SUM(ca.amount_collected) * 100.0 / NULLIF(SUM(ca.amount_due), 0) AS collection_efficiency_pct
+      FROM FACT_COLLECTION_ACTIVITY ca
+      JOIN FACT_COLLECTION_CASE cc ON ca.dim_loan_account_id = cc.dim_loan_account_id
+      JOIN DIM_COLLECTOR c ON cc.dim_collector_id = c.dim_collector_id
+      GROUP BY c.collector_name
+      ORDER BY collection_efficiency_pct DESC
+
+  # ── Provisioning ───────────────────────────────────────────────────────────
+  - name: provision_summary
+    description: Total provision by classification
+    intent_keywords: [provision summary, provisioning, provision by classification, provision amount, total provision]
+    sql_template: >
+      SELECT
+        rc.asset_classification,
+        COUNT(DISTINCT p.dim_loan_account_id) AS account_count,
+        SUM(p.provision_amount) AS total_provision,
+        SUM(p.provision_percentage) / NULLIF(COUNT(*), 0) AS avg_provision_pct
+      FROM FACT_PROVISIONING_SNAPSHOT p
+      JOIN DIM_REGULATORY_CLASSIFICATION rc 
+        ON p.dim_regulatory_classification_id = rc.dim_regulatory_classification_id
+      WHERE p.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_PROVISIONING_SNAPSHOT)
+      GROUP BY rc.asset_classification
+
+  # ── Product-wise Analysis ──────────────────────────────────────────────────
+  - name: product_wise_portfolio
+    description: Portfolio breakdown by product type
+    intent_keywords: [product wise, by product, product breakdown, product portfolio, loan type wise]
+    sql_template: >
+      SELECT
+        p.product_name,
+        p.product_group,
+        COUNT(DISTINCT s.dim_loan_account_id) AS account_count,
+        SUM(s.outstanding_principal) AS total_principal,
+        SUM(s.outstanding_balance) AS total_outstanding,
+        AVG(s.interest_rate) AS avg_interest_rate
+      FROM FACT_LOAN_DAILY_SNAPSHOT s
+      JOIN DIM_PRODUCT p ON s.dim_product_id = p.dim_product_id AND p.is_current = 1
+      WHERE s.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LOAN_DAILY_SNAPSHOT)
+      GROUP BY p.product_name, p.product_group
+      ORDER BY total_principal DESC
+
+  # ── Branch-wise Analysis ───────────────────────────────────────────────────
+  - name: branch_wise_portfolio
+    description: Portfolio breakdown by branch
+    intent_keywords: [branch wise, by branch, branch breakdown, branch portfolio, region wise]
+    sql_template: >
+      SELECT
+        b.branch_name,
+        b.region,
+        b.state,
+        COUNT(DISTINCT s.dim_loan_account_id) AS account_count,
+        SUM(s.outstanding_principal) AS total_principal
+      FROM FACT_LOAN_DAILY_SNAPSHOT s
+      JOIN DIM_BRANCH b ON s.dim_branch_id = b.dim_branch_id AND b.is_current = 1
+      WHERE s.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_LOAN_DAILY_SNAPSHOT)
+      GROUP BY b.branch_name, b.region, b.state
+      ORDER BY total_principal DESC
+
+  # ── Top-N Queries ──────────────────────────────────────────────────────────
+  - name: top_delinquent_accounts
+    description: Top N accounts by outstanding balance in delinquency
+    intent_keywords: [top delinquent, largest overdue, biggest defaulters, top NPA accounts, worst accounts]
+    sql_template: >
+      SELECT TOP 10
+        la.loan_account_number,
+        c.customer_name,
+        d.dpd_days,
+        d.dpd_bucket,
+        s.outstanding_balance,
+        p.product_name
+      FROM FACT_DPD_HISTORY d
+      JOIN FACT_LOAN_DAILY_SNAPSHOT s 
+        ON d.dim_loan_account_id = s.dim_loan_account_id AND d.snapshot_date = s.snapshot_date
+      JOIN DIM_LOAN_ACCOUNT la 
+        ON d.dim_loan_account_id = la.dim_loan_account_id AND la.is_current = 1
+      JOIN DIM_CUSTOMER c 
+        ON d.dim_customer_id = c.dim_customer_id AND c.is_current = 1
+      JOIN DIM_PRODUCT p 
+        ON s.dim_product_id = p.dim_product_id AND p.is_current = 1
+      WHERE d.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_DPD_HISTORY)
+        AND d.dpd_days > 0
+      ORDER BY s.outstanding_balance DESC
+
+  - name: top_customers_by_exposure
+    description: Top customers by total exposure
+    intent_keywords: [top customers, largest exposure, biggest borrowers, top borrowers, highest exposure]
+    sql_template: >
+      SELECT TOP 10
+        c.customer_name,
+        e.total_exposure,
+        e.total_outstanding,
+        e.number_of_accounts
+      FROM FACT_CUSTOMER_EXPOSURE_SNAPSHOT e
+      JOIN DIM_CUSTOMER c ON e.dim_customer_id = c.dim_customer_id AND c.is_current = 1
+      WHERE e.snapshot_date = (SELECT MAX(snapshot_date) FROM FACT_CUSTOMER_EXPOSURE_SNAPSHOT)
+      ORDER BY e.total_exposure DESC

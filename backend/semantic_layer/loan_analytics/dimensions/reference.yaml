@@ -1,0 +1,128 @@
+# Collector, Collateral, Rejection, Payment Mode, and other reference dimensions
+
+# ── Collector ───────────────────────────────────────────────────────────────
+dimensions:
+  - name: dim_collector_id
+    id: dim_loan_coll_pk
+    category: identity
+    data_type: bigint
+    cardinality: high
+    source_table: DIM_COLLECTOR
+    source_column: dim_collector_id
+    description: "Surrogate primary key for DIM_COLLECTOR. Use for all JOINs."
+    is_primary_key: true
+
+  - name: collector_name
+    id: dim_loan_coll_001
+    category: collections
+    data_type: string
+    cardinality: medium
+    source_table: DIM_COLLECTOR
+    source_column: collector_name
+    description: "Name of the collections agent or agency"
+
+  - name: agency_name
+    id: dim_loan_coll_002
+    category: collections
+    data_type: string
+    cardinality: low
+    source_table: DIM_COLLECTOR
+    source_column: agency_name
+    description: "Name of the external collection agency"
+
+# ── Collateral Type ─────────────────────────────────────────────────────────
+  - name: collateral_type_name
+    id: dim_loan_collt_001
+    category: collateral
+    data_type: string
+    cardinality: low
+    source_table: DIM_COLLATERAL_TYPE
+    source_column: collateral_type_name
+    description: "Type of collateral (e.g., Property, Vehicle, Gold, FD)"
+
+  - name: collateral_category
+    id: dim_loan_collt_002
+    category: collateral
+    data_type: string
+    cardinality: low
+    source_table: DIM_COLLATERAL_TYPE
+    source_column: category
+    description: "Broad collateral category"
+
+# ── Rejection Reason ────────────────────────────────────────────────────────
+  - name: rejection_reason
+    id: dim_loan_rej_001
+    category: origination
+    data_type: string
+    cardinality: low
+    source_table: DIM_REJECTION_REASON
+    source_column: rejection_reason
+    description: "Reason for loan application rejection"
+
+  - name: rejection_category
+    id: dim_loan_rej_002
+    category: origination
+    data_type: string
+    cardinality: low
+    source_table: DIM_REJECTION_REASON
+    source_column: category
+    description: "Broad category of rejection (e.g., Credit, Income, Document)"
+
+# ── Payment Mode ────────────────────────────────────────────────────────────
+  - name: payment_mode
+    id: dim_loan_pay_001
+    category: servicing
+    data_type: string
+    cardinality: low
+    source_table: DIM_PAYMENT_MODE
+    source_column: payment_mode_name
+    description: "Mode of payment (e.g., NACH, NEFT, Cash, UPI)"
+
+# ── Collection Outcome ──────────────────────────────────────────────────────
+  - name: collection_outcome
+    id: dim_loan_cout_001
+    category: collections
+    data_type: string
+    cardinality: low
+    source_table: DIM_COLLECTION_OUTCOME
+    source_column: outcome_name
+    description: "Outcome of a collection activity (e.g., Paid, PTP, Skip, RTP)"
+
+# ── Write-Off Reason ────────────────────────────────────────────────────────
+  - name: write_off_reason
+    id: dim_loan_wor_001
+    category: write_off
+    data_type: string
+    cardinality: low
+    source_table: DIM_WRITE_OFF_REASON
+    source_column: write_off_reason
+    description: "Reason for loan write-off"
+
+# ── Restructuring Reason ────────────────────────────────────────────────────
+  - name: restructuring_reason
+    id: dim_loan_restr_001
+    category: restructuring
+    data_type: string
+    cardinality: low
+    source_table: DIM_RESTRUCTURING_REASON
+    source_column: restructuring_reason
+    description: "Reason for loan restructuring (e.g., COVID relief, financial hardship)"
+
+# ── GL Account ──────────────────────────────────────────────────────────────
+  - name: gl_account_name
+    id: dim_loan_gl_001
+    category: finance
+    data_type: string
+    cardinality: medium
+    source_table: DIM_GL_ACCOUNT
+    source_column: gl_account_name
+    description: "General ledger account name"
+
+  - name: gl_category
+    id: dim_loan_gl_002
+    category: finance
+    data_type: string
+    cardinality: low
+    source_table: DIM_GL_ACCOUNT
+    source_column: gl_category
+    description: "Category of GL account"

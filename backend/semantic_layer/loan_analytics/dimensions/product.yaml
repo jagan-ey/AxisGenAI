@@ -1,0 +1,48 @@
+# Product dimensions for Loan Analytics
+dimensions:
+  - name: dim_product_id
+    id: dim_loan_prod_pk
+    category: identity
+    data_type: bigint
+    cardinality: high
+    source_table: DIM_PRODUCT
+    source_column: dim_product_id
+    description: "Surrogate primary key for DIM_PRODUCT. Use this column for all JOINs to fact tables (NOT product_id). NOTE: There is NO 'product_type' column — use 'product_name' or 'product_group' instead."
+    is_primary_key: true
+
+  - name: product_code
+    id: dim_loan_prod_001
+    category: product
+    data_type: string
+    cardinality: medium
+    source_table: DIM_PRODUCT
+    source_column: product_code
+    description: "Unique code for the loan product"
+
+  - name: product_name
+    id: dim_loan_prod_002
+    category: product
+    data_type: string
+    cardinality: medium
+    source_table: DIM_PRODUCT
+    source_column: product_name
+    description: "Full name of the loan product (e.g., Home Loan Fixed 5Y)"
+
+  - name: product_group
+    id: dim_loan_prod_003
+    category: product
+    data_type: string
+    cardinality: low
+    source_table: DIM_PRODUCT
+    source_column: product_group
+    description: "High-level product grouping (e.g., Retail, Corporate, SME)"
+
+  - name: interest_type
+    id: dim_loan_prod_004
+    category: product
+    data_type: string
+    cardinality: low
+    source_table: DIM_PRODUCT
+    source_column: interest_type
+    description: "Interest rate type"
+    allowed_values: ["Fixed", "Floating", "Hybrid"]

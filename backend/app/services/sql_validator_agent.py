@@ -6,7 +6,7 @@ This agent tries to execute the query (or validate column names) and uses error 
 to generate corrected SQL.
 """
 
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, List
 import logging
 import re
 import os
@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.services.prompt_loader import get_prompt_loader
+from app.services.orchestrator_agent import get_semantic_layer_service
 
 # Setup dedicated logger for SQL validator debugging
 _log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'logs')
@@ -45,8 +46,136 @@ if settings.DEBUG:
 _logger = logging.getLogger(__name__)
 
 
+def _mask_sql_for_log(sql: str) -> str:
+    """Mask string literals in SQL before writing to logs (prevents PII leakage)."""
+    if not sql or not settings.DATA_MASKING_ENABLED:
+        return sql or ""
+    from app.services.data_masking_service import get_masking_service
+    return get_masking_service().mask_sql_literals(sql)
+
+
 class SQLValidatorAgent:
     """Validates and corrects SQL queries using database schema validation"""
+    
+    # ── Deterministic column-name replacements ──────────────────────────────
+    # Built from the semantic layer joins YAML. Maps (table, wrong_col) → correct_col.
+    # These are the most common hallucination patterns the LLM produces.
+    _DETERMINISTIC_COLUMN_FIXES: dict = {
+        # ─── PK columns — LLM strips the "dim_" prefix ───
+        ("DIM_BRANCH", "branch_id"): "dim_branch_id",
+        ("DIM_CHANNEL", "channel_id"): "dim_channel_id",
+        ("DIM_PRODUCT", "product_id"): "dim_product_id",
+        ("DIM_CUSTOMER", "customer_id"): "dim_customer_id",
+        ("DIM_LOAN_ACCOUNT", "loan_account_id"): "dim_loan_account_id",
+        ("DIM_COLLECTOR", "collector_id"): "dim_collector_id",
+        ("DIM_COLLATERAL_TYPE", "collateral_type_id"): "dim_collateral_type_id",
+        ("DIM_REGULATORY_CLASSIFICATION", "regulatory_classification_id"): "dim_regulatory_classification_id",
+        ("DIM_REGULATORY_CLASSIFICATION", "classification_id"): "dim_regulatory_classification_id",
+        ("DIM_GL_ACCOUNT", "gl_account_id"): "dim_gl_account_id",
+        ("DIM_REJECTION_REASON", "rejection_reason_id"): "dim_rejection_reason_id",
+        ("DIM_PAYMENT_MODE", "payment_mode_id"): "dim_payment_mode_id",
+        ("DIM_COLLECTION_OUTCOME", "collection_outcome_id"): "dim_collection_outcome_id",
+        ("DIM_WRITE_OFF_REASON", "write_off_reason_id"): "dim_write_off_reason_id",
+        ("DIM_RESTRUCTURING_REASON", "restructuring_reason_id"): "dim_restructuring_reason_id",
+        ("DIM_DATE", "date_id"): "dim_date_id",
+        ("DIM_CUSTOMER_CREDIT_PROFILE", "customer_credit_profile_id"): "dim_customer_credit_profile_id",
+        ("DIM_LIMIT", "limit_id"): "dim_limit_id",
+        ("DIM_SOURCE_SYSTEM", "source_system_id"): "dim_source_system_id",
+        # ─── Non-existent columns — common hallucinations ───
+        ("DIM_PRODUCT", "product_type"): "product_group",
+        ("DIM_BRANCH", "zone"): "region",
+        # ─── DIM_LOAN_ACCOUNT hallucinations (these FKs don't exist here) ───
+        # LLM invents dim_branch_id and dim_product_id on DIM_LOAN_ACCOUNT.
+        # The correct path is DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT → DIM_BRANCH/DIM_PRODUCT.
+        ("DIM_LOAN_ACCOUNT", "dim_branch_id"): None,
+        ("DIM_LOAN_ACCOUNT", "dim_product_id"): None,
+        # ─── FACT_LOAN_DAILY_SNAPSHOT hallucinations ───
+        ("FACT_LOAN_DAILY_SNAPSHOT", "balance"): "total_outstanding",
+        ("FACT_LOAN_DAILY_SNAPSHOT", "outstanding_balance"): "total_outstanding",
+        ("FACT_LOAN_DAILY_SNAPSHOT", "outstanding_amount"): "total_outstanding",
+        ("FACT_LOAN_DAILY_SNAPSHOT", "loan_balance"): "total_outstanding",
+        ("FACT_LOAN_DAILY_SNAPSHOT", "outstanding_exposure"): "total_outstanding",
+        # ─── FACT_RECOVERY_TRANSACTION hallucinations ───
+        ("FACT_RECOVERY_TRANSACTION", "recovery_amount"): "amount",
+        ("FACT_RECOVERY_TRANSACTION", "recovered_amount"): "amount",
+        ("FACT_RECOVERY_TRANSACTION", "recovery_date"): "transaction_date",
+        ("FACT_RECOVERY_TRANSACTION", "recovery_method"): "method",
+        # ─── FACT_PAYMENT_TRANSACTION hallucinations ───
+        ("FACT_PAYMENT_TRANSACTION", "payment_amount"): "amount",
+        ("FACT_PAYMENT_TRANSACTION", "payment_date"): "transaction_date",
+        # ─── FACT_DPD_HISTORY hallucinations ───
+        ("FACT_DPD_HISTORY", "dpd_bucket"): "bucket",
+        ("FACT_DPD_HISTORY", "dpd_stage"): "stage",
+        ("FACT_DPD_HISTORY", "days_past_due"): "dpd",
+        # ─── FACT_LTV_SNAPSHOT hallucinations ───
+        ("FACT_LTV_SNAPSHOT", "ltv_ratio"): "ltv",
+        ("FACT_LTV_SNAPSHOT", "loan_to_value"): "ltv",
+        ("FACT_LTV_SNAPSHOT", "loan_to_value_ratio"): "ltv",
+        # ─── DIM_COLLATERAL_TYPE hallucinations ───
+        ("DIM_COLLATERAL_TYPE", "collateral_type"): "collateral_type_name",
+        ("DIM_COLLATERAL_TYPE", "type_name"): "collateral_type_name",
+        ("DIM_COLLATERAL_TYPE", "name"): "collateral_type_name",
+        # ─── FACT_APPLICATION_DECISION hallucinations ───
+        ("FACT_APPLICATION_DECISION", "application_status"): "decision_outcome",
+        ("FACT_APPLICATION_DECISION", "status"): "decision_outcome",
+        ("FACT_APPLICATION_DECISION", "decision_status"): "decision_outcome",
+        # ─── FACT_COLLATERAL_MASTER hallucinations ───
+        ("FACT_COLLATERAL_MASTER", "collateral_value"): "pledged_amount",
+        ("FACT_COLLATERAL_MASTER", "collateral_amount"): "pledged_amount",
+        # ─── FACT_FEE_CHARGE_TRANSACTION hallucinations ───
+        ("FACT_FEE_CHARGE_TRANSACTION", "fee_amount"): "amount",
+        ("FACT_FEE_CHARGE_TRANSACTION", "charge_amount"): "amount",
+        # ─── FACT_CUSTOMER_EXPOSURE_SNAPSHOT hallucinations ───
+        ("FACT_CUSTOMER_EXPOSURE_SNAPSHOT", "outstanding_exposure"): "total_exposure",
+        ("FACT_CUSTOMER_EXPOSURE_SNAPSHOT", "total_outstanding"): "total_exposure",
+        # ─── FACT_PROVISIONING_SNAPSHOT hallucinations ───
+        ("FACT_PROVISIONING_SNAPSHOT", "provisioning_amount"): "provision_amount",
+        ("FACT_PROVISIONING_SNAPSHOT", "provisioning_percentage"): "provision_percentage",
+        # ─── DIM_COLLECTION_OUTCOME hallucinations ───
+        ("DIM_COLLECTION_OUTCOME", "outcome"): "outcome_name",
+        ("DIM_COLLECTION_OUTCOME", "collection_outcome"): "outcome_name",
+        # ─── DIM_REJECTION_REASON hallucinations ───
+        ("DIM_REJECTION_REASON", "reason"): "rejection_reason",
+        ("DIM_REJECTION_REASON", "rejection_reason_name"): "rejection_reason",
+        # ─── DIM_WRITE_OFF_REASON hallucinations ───
+        ("DIM_WRITE_OFF_REASON", "reason"): "write_off_reason",
+        # ─── DIM_RESTRUCTURING_REASON hallucinations ───
+        ("DIM_RESTRUCTURING_REASON", "reason"): "restructuring_reason",
+        # ─── Dimension columns wrongly placed on FACT tables (GPT-4o-mini hallucinations) ───
+        # These columns live on dimension tables, not fact tables.
+        # The LLM puts them directly on the fact table instead of doing a JOIN.
+        # We map them to None so the deterministic fixer can flag them for LLM repair.
+        ("FACT_LOAN_APPLICATION", "branch_name"): None,
+        ("FACT_LOAN_APPLICATION", "customer_name"): None,
+        ("FACT_LOAN_APPLICATION", "product_name"): None,
+        ("FACT_LOAN_APPLICATION", "product_group"): None,
+        ("FACT_LOAN_APPLICATION", "region"): None,
+        ("FACT_LOAN_APPLICATION", "loan_type"): None,
+        ("FACT_LOAN_DAILY_SNAPSHOT", "branch_name"): None,
+        ("FACT_LOAN_DAILY_SNAPSHOT", "customer_name"): None,
+        ("FACT_LOAN_DAILY_SNAPSHOT", "product_name"): None,
+        ("FACT_LOAN_DAILY_SNAPSHOT", "product_group"): None,
+        ("FACT_LOAN_DAILY_SNAPSHOT", "region"): None,
+        ("FACT_LOAN_DAILY_SNAPSHOT", "loan_type"): None,
+    }
+
+    # Tables that DO NOT have dim_branch_id — LLM often invents this column  
+    _TABLES_WITHOUT_BRANCH_ID = {
+        "DIM_LOAN_ACCOUNT",  # No dim_branch_id; reach DIM_BRANCH via FACT_LOAN_DAILY_SNAPSHOT
+        "FACT_PAYMENT_TRANSACTION", "FACT_RECOVERY_TRANSACTION",
+        "FACT_DPD_HISTORY", "FACT_NPA_EVENT",
+        "FACT_PROVISIONING_SNAPSHOT", "FACT_COLLECTION_CASE",
+        "FACT_COLLECTION_ACTIVITY", "FACT_COLLATERAL_MASTER",
+        "FACT_COLLATERAL_VALUATION_SNAPSHOT", "FACT_LTV_SNAPSHOT",
+        "FACT_GL_LOAN_BALANCE_SNAPSHOT", "FACT_CUSTOMER_EXPOSURE_SNAPSHOT",
+        "FACT_WRITE_OFF_EVENT", "FACT_SETTLEMENT_EVENT",
+        "FACT_RESTRUCTURING_EVENT", "FACT_MORATORIUM_PERIOD",
+        "FACT_FIELD_VISIT", "FACT_LEGAL_CASE",
+        "FACT_PROMISE_TO_PAY", "FACT_REPAYMENT_SCHEDULE",
+        "FACT_INTEREST_ACCRUAL_SNAPSHOT", "FACT_FEE_CHARGE_TRANSACTION",
+        "FACT_CAM_RISK_SCORE", "FACT_APPLICATION_DECISION",
+        "FACT_DATA_QUALITY_ISSUE",
+    }
     
     def __init__(self, db: Session):
         self.db = db
@@ -56,43 +185,102 @@ class SQLValidatorAgent:
         self._column_cache = {}  # Cache column names per table
         self._prompt_loader = get_prompt_loader()
     
+    # ── Deterministic column-name fixer (no LLM, pure regex) ────────────────
+    def _apply_deterministic_column_fixes(self, sql: str) -> Tuple[str, List[str]]:
+        """
+        Apply deterministic column-name fixes based on _DETERMINISTIC_COLUMN_FIXES.
+        Also detects and removes invalid dim_branch_id references on tables that lack it.
+        Returns (fixed_sql, list_of_changes_applied).
+        This runs BEFORE any LLM call to catch the most common hallucination patterns.
+        """
+        # Build alias → table mapping from the SQL
+        alias_pattern = re.compile(
+            r"\b(?:FROM|JOIN)\s+(?:\[?dbo\]?\.)?\[?(\w+)\]?\s+(?:AS\s+)?(\w+)",
+            re.IGNORECASE
+        )
+        aliases: Dict[str, str] = {}
+        for match in alias_pattern.finditer(sql):
+            table = match.group(1)
+            alias = match.group(2)
+            if alias and alias.upper() not in ("AS", "ON", "WHERE", "AND", "OR", "SET", "SELECT", "LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "FULL"):
+                aliases[alias] = table
+
+        changes: List[str] = []
+        fixed_sql = sql
+
+        for (target_table, wrong_col), correct_col in self._DETERMINISTIC_COLUMN_FIXES.items():
+            # Find all aliases (and bare table names) that refer to target_table
+            refs = [target_table]  # bare table name
+            for alias, tbl in aliases.items():
+                if tbl.upper() == target_table.upper():
+                    refs.append(alias)
+
+            for ref in refs:
+                # Pattern: ref.wrong_col (word-boundary safe)
+                pattern = re.compile(
+                    rf"\b{re.escape(ref)}\.{re.escape(wrong_col)}\b",
+                    re.IGNORECASE,
+                )
+                if pattern.search(fixed_sql):
+                    if correct_col is None:
+                        # None means this column does NOT belong on this table at all
+                        # (e.g., branch_name on FACT_LOAN_APPLICATION — it lives on DIM_BRANCH).
+                        # We can't do a simple swap; flag it so the LLM repair knows exactly what's wrong.
+                        changes.append(
+                            f"NEEDS_JOIN: {ref}.{wrong_col} does not exist on {target_table}. "
+                            f"Column '{wrong_col}' likely belongs on a DIM_ table — use a JOIN instead."
+                        )
+                    else:
+                        fixed_sql = pattern.sub(f"{ref}.{correct_col}", fixed_sql)
+                        changes.append(f"{ref}.{wrong_col} → {ref}.{correct_col}")
+
+        # ─── Detect invalid dim_branch_id on tables that don't have it ───
+        # LLM often invents dim_branch_id on tables like FACT_PAYMENT_TRANSACTION
+        for alias, tbl in list(aliases.items()):
+            if tbl.upper() in self._TABLES_WITHOUT_BRANCH_ID:
+                # Check if SQL references alias.dim_branch_id
+                branch_pat = re.compile(
+                    rf"\b{re.escape(alias)}\.dim_branch_id\b",
+                    re.IGNORECASE,
+                )
+                if branch_pat.search(fixed_sql):
+                    _validator_logger.warning(
+                        f"⚠️ Invalid dim_branch_id on {tbl} (alias {alias}) — "
+                        f"this table does NOT have dim_branch_id. "
+                        f"Only FACT_LOAN_APPLICATION and FACT_LOAN_DAILY_SNAPSHOT have it."
+                    )
+                    changes.append(f"WARNING: {alias}.dim_branch_id invalid on {tbl}")
+        # Also check bare table names
+        for tbl in self._TABLES_WITHOUT_BRANCH_ID:
+            branch_pat = re.compile(
+                rf"\b{re.escape(tbl)}\.dim_branch_id\b",
+                re.IGNORECASE,
+            )
+            if branch_pat.search(fixed_sql):
+                _validator_logger.warning(
+                    f"⚠️ Invalid dim_branch_id on {tbl} (bare ref) — "
+                    f"this table does NOT have dim_branch_id."
+                )
+                if f"WARNING: {tbl}.dim_branch_id invalid on {tbl}" not in changes:
+                    changes.append(f"WARNING: {tbl}.dim_branch_id invalid on {tbl}")
+
+        if changes:
+            _validator_logger.info(f"🔧 Deterministic column fixes applied: {changes}")
+            _logger.info(f"Deterministic column fixes: {changes}")
+
+        return fixed_sql, changes
+
     def _ensure_initialized(self):
         if self._initialized:
             _validator_logger.debug("LLM already initialized")
             return
         try:
             _validator_logger.info("📝 Initializing LLM for SQL Validator...")
-            from langchain_openai import AzureChatOpenAI
+            from app.core.llm_factory import get_llm
             
-            # Get config values - settings uses AliasChoices so both names should work
-            # But check if values are empty and try alternative access
-            azure_endpoint = settings.AZURE_ENDPOINT if settings.AZURE_ENDPOINT else ''
-            api_key = settings.OPENAI_API_KEY if settings.OPENAI_API_KEY else ''
-            api_version = settings.AZURE_API_VERSION if settings.AZURE_API_VERSION else '2025-01-01-preview'
-            deployment_name = settings.AZURE_DEPLOYMENT_NAME if settings.AZURE_DEPLOYMENT_NAME else 'gpt-4o'
-            
-            # If still empty, the config might be using the new field names directly
-            # Since settings uses AliasChoices, both should be available, but let's be safe
-            if not azure_endpoint:
-                # Try accessing via the validation alias
-                azure_endpoint = getattr(settings, 'AZURE_OPENAI_ENDPOINT', '') or settings.AZURE_ENDPOINT
-            if not api_key:
-                api_key = getattr(settings, 'AZURE_OPENAI_API_KEY', '') or settings.OPENAI_API_KEY
-            
-            _validator_logger.info(f"📝 LLM Config - Endpoint: {azure_endpoint[:50] if azure_endpoint else 'None'}..., API Key: {'***' if api_key else 'None'}, Deployment: {deployment_name}")
-            
-            if not azure_endpoint or not api_key:
-                raise ValueError(f"Missing Azure OpenAI config - Endpoint: {bool(azure_endpoint)}, API Key: {bool(api_key)}")
-            
-            self._llm = AzureChatOpenAI(
-                azure_endpoint=azure_endpoint,
-                api_key=api_key,
-                api_version=api_version,
-                deployment_name=deployment_name,
-                temperature=0.0,
-            )
+            self._llm = get_llm(temperature=0.0)
             self._initialized = True
-            _validator_logger.info("✅ LLM initialized successfully")
+            _validator_logger.info(f"✅ LLM initialized successfully (provider: {settings.LLM_PROVIDER})")
             
             # Initialize vector knowledge base for business context
             try:
@@ -108,7 +296,7 @@ class SQLValidatorAgent:
             self._llm = None
             self._initialized = True
     
-    def validate_and_correct(
+    async def validate_and_correct(
         self,
         sql_query: str,
         original_question: str,
@@ -127,13 +315,32 @@ class SQLValidatorAgent:
                 "attempts": int
             }
         """
+        # ── Step 0: Apply deterministic column-name fixes (no LLM needed) ──
+        sql_query, det_changes = self._apply_deterministic_column_fixes(sql_query)
+        if det_changes:
+            _validator_logger.info(f"🔧 Pre-validation deterministic fixes: {det_changes}")
+            # If the original error was about invalid columns that we just fixed,
+            # clear the error and re-validate cleanly
+            if error_message and "Invalid column name" in error_message:
+                # Check if all the invalid columns in the error are ones we just fixed
+                _validator_logger.info("Re-checking if deterministic fixes resolved the column errors...")
+                schema_check = self._validate_against_schema(sql_query)
+                if schema_check["valid"]:
+                    _validator_logger.info("✅ Deterministic fixes fully resolved the error — no LLM needed")
+                    return {
+                        "valid": True,
+                        "corrected_sql": sql_query,
+                        "error": None,
+                        "attempts": 0
+                    }
+
         # CRITICAL: If error_message is provided (from SQL execution failure), ALWAYS attempt correction
         # This ensures validator handles all SQLMaker errors, even if schema validation passes
         if error_message:
             _validator_logger.info("=" * 80)
             _validator_logger.info("🔧 VALIDATOR: Error message provided - ALWAYS attempting correction")
             _validator_logger.info(f"Error message: {error_message[:500]}")
-            _validator_logger.info(f"Original SQL: {sql_query}")
+            _validator_logger.info(f"Original SQL: {_mask_sql_for_log(sql_query)}")
             _logger.info(f"Error message provided from execution failure. Will ALWAYS attempt correction: {error_message[:200]}")
             
             # Ensure LLM is initialized before attempting correction
@@ -145,7 +352,7 @@ class SQLValidatorAgent:
             if self._llm:
                 _validator_logger.info("✅ LLM is available - proceeding with correction")
                 _validator_logger.info("📝 Calling _correct_sql_with_llm()...")
-                correction_result = self._correct_sql_with_llm(
+                correction_result = await self._correct_sql_with_llm(
                     sql_query=sql_query,
                     error_message=error_message,
                     original_question=original_question,
@@ -161,7 +368,7 @@ class SQLValidatorAgent:
                 if correction_result.get("corrected_sql"):
                     corrected_sql = correction_result["corrected_sql"]
                     _validator_logger.info(f"✅ LLM generated corrected SQL:")
-                    _validator_logger.info(f"SQL: {corrected_sql}")
+                    _validator_logger.info(f"SQL: {_mask_sql_for_log(corrected_sql)}")
                     
                     _validator_logger.info("📝 Re-validating corrected SQL against schema...")
                     re_validation = self._validate_against_schema(corrected_sql)
@@ -215,7 +422,7 @@ class SQLValidatorAgent:
             if obvious_errors:
                 _logger.info(f"Detected obvious column errors or unnecessary joins, attempting correction: {obvious_errors}")
                 if self._llm:
-                    correction_result = self._correct_sql_with_llm(
+                    correction_result = await self._correct_sql_with_llm(
                         sql_query=sql_query,
                         error_message=f"Query optimization needed: {obvious_errors}. Consider simplifying by removing unnecessary joins.",
                         original_question=original_question,
@@ -233,12 +440,35 @@ class SQLValidatorAgent:
                             }
             return {"valid": True, "corrected_sql": sql_query, "error": None, "attempts": 0}
         
+        # Semantic layer validation — catch domain-specific issues even if schema validates
+        semantic_violations = self._validate_with_semantic_rules(sql_query)
+        if semantic_violations and self._llm:
+            _logger.info(f"Semantic layer violations detected: {semantic_violations}")
+            _validator_logger.info(f"🔍 Semantic layer violations: {semantic_violations}")
+            correction_result = await self._correct_sql_with_llm(
+                sql_query=sql_query,
+                error_message=f"Semantic validation issues: {semantic_violations}",
+                original_question=original_question,
+                schema_info=schema_info
+            )
+            if correction_result.get("corrected_sql"):
+                re_validation = self._validate_against_schema(correction_result["corrected_sql"])
+                if re_validation["valid"]:
+                    return {
+                        "valid": True,
+                        "corrected_sql": correction_result["corrected_sql"],
+                        "error": None,
+                        "attempts": 1
+                    }
+            # If correction failed or no corrected SQL, return original since schema was valid
+            return {"valid": True, "corrected_sql": sql_query, "error": None, "attempts": 0}
+        
         # If validation failed, ALWAYS try to correct using LLM
         # Use provided error_message if available (from execution), otherwise use schema validation error
         error_msg = error_message if error_message else schema_validation.get('error', 'Unknown error')
         _logger.info(f"SQL validation failed: {error_msg}, attempting correction...")
         if self._llm:
-            correction_result = self._correct_sql_with_llm(
+            correction_result = await self._correct_sql_with_llm(
                 sql_query=sql_query,
                 error_message=error_msg,
                 original_question=original_question,
@@ -466,6 +696,76 @@ class SQLValidatorAgent:
             # If validation itself fails, assume valid (fail open)
             return {"valid": True, "error": None}
     
+    def _validate_with_semantic_rules(self, sql: str) -> Optional[str]:
+        """
+        Validate SQL against semantic layer rules (SCD2, date FK type, NPA naming, etc.).
+        Returns a string describing violations, or None if clean.
+        """
+        try:
+            sls = get_semantic_layer_service()
+            if not sls or not settings.SEMANTIC_LAYER_ENABLED:
+                return None
+
+            applicable_rules = sls.get_validation_rules_for_sql(sql)
+            if not applicable_rules:
+                return None
+
+            violations = []
+            sql_upper = sql.upper()
+
+            for rule in applicable_rules:
+                rule_id = rule.get("rule_id", "UNKNOWN")
+                check_type = rule.get("check_type", "")
+                severity = rule.get("severity", "warning")
+
+                # Only enforce error-level and warning-level rules
+                if severity not in ("error", "warning"):
+                    continue
+
+                if check_type == "must_contain":
+                    pattern = rule.get("pattern", "")
+                    if pattern and not re.search(pattern, sql, re.IGNORECASE):
+                        # Check if the relevant tables are actually in the query
+                        tables = rule.get("applies_to_tables", [])
+                        if tables and any(t.upper() in sql_upper for t in tables):
+                            violations.append(
+                                f"[{rule_id}] {rule.get('description', 'Missing required clause')}. "
+                                f"Fix: {rule.get('fix_template', 'Add required WHERE clause')}"
+                            )
+
+                elif check_type == "must_not_contain":
+                    pattern = rule.get("pattern", "")
+                    if pattern and re.search(pattern, sql, re.IGNORECASE):
+                        violations.append(
+                            f"[{rule_id}] {rule.get('description', 'Forbidden pattern found')}. "
+                            f"Fix: {rule.get('fix_template', 'Remove the pattern')}"
+                        )
+
+                elif check_type == "replace_pattern":
+                    wrong = rule.get("wrong_pattern", "")
+                    if wrong and re.search(wrong, sql, re.IGNORECASE):
+                        violations.append(
+                            f"[{rule_id}] {rule.get('description', 'Incorrect pattern')}. "
+                            f"Fix: {rule.get('fix_template', 'Use correct pattern')}"
+                        )
+
+                elif check_type == "sql_function":
+                    pattern = rule.get("pattern", "")
+                    if pattern and re.search(pattern, sql, re.IGNORECASE):
+                        violations.append(
+                            f"[{rule_id}] {rule.get('description', 'SQL function issue')}. "
+                            f"Fix: {rule.get('fix_template', 'Use correct syntax')}"
+                        )
+
+            if not violations:
+                return None
+
+            return "; ".join(violations)
+
+        except Exception as e:
+            _logger.warning(f"Semantic rule validation error: {e}")
+            return None
+    
     def _extract_tables(self, sql: str) -> list:
         """Extract table names from SQL"""
         tables = []
@@ -542,25 +842,34 @@ class SQLValidatorAgent:
         
         # Also extract unqualified column names from WHERE clause (e.g., WHERE column_name = 'value')
         # This catches cases where column is used without table prefix
-        where_pattern = re.compile(r"WHERE\s+(.+?)(?:\s+ORDER\s+BY|\s*$)", re.IGNORECASE | re.DOTALL)
-        where_match = where_pattern.search(sql)
+        # First, strip string literals so we don't pick up words inside quotes
+        sql_no_strings = re.sub(r"'[^']*'", "''", sql)
+        where_pattern = re.compile(r"WHERE\s+(.+?)(?:\s+ORDER\s+BY|\s+GROUP\s+BY|\s*$)", re.IGNORECASE | re.DOTALL)
+        where_match = where_pattern.search(sql_no_strings)
         if where_match:
             where_clause = where_match.group(1)
             # Extract column names that appear before =, <, >, etc. (unqualified)
             unqualified_col_pattern = re.compile(r"\b([A-Z_][A-Z0-9_]*)\s*[=<>!]", re.IGNORECASE)
             tables_found = self._extract_tables(sql)
+            # Build set of already-captured column names (any table) for deduplication
+            already_captured_cols = {c.upper() for _, c in columns}
             for match in unqualified_col_pattern.finditer(where_clause):
                 col_name = match.group(1)
-                # Skip if this column was already captured with a table prefix
-                if not any(t == table and c.upper() == col_name.upper() for t, c in columns):
-                    # If we found tables in the query, try to match unqualified columns to those tables
-                    if tables_found:
-                        # For unqualified columns, check against all tables found
-                        for table in tables_found:
-                            columns.append((table, col_name))
-                    else:
-                        # If no tables found, still add it (will be validated later)
-                        columns.append(("unknown", col_name))
+                # Skip SQL keywords that may appear in WHERE clause
+                if col_name.upper() in ("AND", "OR", "NOT", "IN", "IS", "NULL", "BETWEEN", "LIKE", "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END"):
+                    continue
+                # Skip if this column was already captured with ANY table prefix
+                # This prevents re-attributing qualified columns (e.g., b.branch_name) to other tables
+                if col_name.upper() in already_captured_cols:
+                    continue
+                # If we found tables in the query, try to match unqualified columns to those tables
+                if tables_found:
+                    # For unqualified columns, check against all tables found
+                    for table in tables_found:
+                        columns.append((table, col_name))
+                else:
+                    # If no tables found, still add it (will be validated later)
+                    columns.append(("unknown", col_name))
         
         return columns
     
@@ -716,7 +1025,7 @@ class SQLValidatorAgent:
                     sql = re.sub(r"SELECT\s+", "SELECT TOP 0 ", sql, count=1, flags=re.IGNORECASE)
         return sql
     
-    def _correct_sql_with_llm(
+    async def _correct_sql_with_llm(
         self,
         sql_query: str,
         error_message: str,
@@ -872,17 +1181,17 @@ class SQLValidatorAgent:
                 _validator_logger.warning("⚠️ No actual columns info available for LLM - this may cause incorrect column names")
             
             _validator_logger.info("📝 Invoking LLM for SQL correction...")
-            resp = self._llm.invoke([
+            resp = await self._llm.ainvoke([
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=user_prompt)
             ])
             
             _validator_logger.info("✅ LLM response received")
             corrected_sql = resp.content if hasattr(resp, "content") else str(resp)
-            _validator_logger.info(f"📝 Raw LLM response (first 500 chars): {corrected_sql[:500]}")
+            _validator_logger.info(f"📝 Raw LLM response (first 500 chars): {_mask_sql_for_log(corrected_sql[:500])}")
             
             corrected_sql = self._clean_sql(corrected_sql)
-            _validator_logger.info(f"📝 Cleaned SQL: {corrected_sql}")
+            _validator_logger.info(f"📝 Cleaned SQL: {_mask_sql_for_log(corrected_sql)}")
             
             # Validate the corrected SQL
             validation = self._validate_against_schema(corrected_sql)

@@ -1,0 +1,717 @@
+# ════════════════════════════════════════════════════════════════════════════
+# Join Registry — Loan Analytics Domain (v3.0 — Schema-Verified)
+# Defines all fact-to-dimension and dimension-to-dimension relationships.
+# FK columns verified against Loans_DB.sql actual schema.
+# Used by the SemanticLayerService for automatic join path resolution.
+# ════════════════════════════════════════════════════════════════════════════
+#
+# ╔══════════════════════════════════════════════════════════════════════════╗
+# ║  CRITICAL — dim_branch_id AVAILABILITY                                ║
+# ║                                                                        ║
+# ║  ONLY these two fact tables have dim_branch_id:                        ║
+# ║    • FACT_LOAN_APPLICATION                                             ║
+# ║    • FACT_LOAN_DAILY_SNAPSHOT                                          ║
+# ║                                                                        ║
+# ║  ALL other fact tables (FACT_PAYMENT_TRANSACTION,                      ║
+# ║  FACT_RECOVERY_TRANSACTION, FACT_DPD_HISTORY, FACT_COLLATERAL_MASTER,  ║
+# ║  FACT_COLLECTION_CASE, FACT_NPA_EVENT, FACT_PROVISIONING_SNAPSHOT,     ║
+# ║  etc.) do NOT have dim_branch_id. To reach DIM_BRANCH from these      ║
+# ║  tables, you MUST join through FACT_LOAN_DAILY_SNAPSHOT first.         ║
+# ║  NOTE: DIM_LOAN_ACCOUNT also does NOT have dim_branch_id or           ║
+# ║  dim_product_id. Use FACT_LOAN_DAILY_SNAPSHOT as the bridge.           ║
+# ║                                                                        ║
+# ║  COLUMN NAME REMINDERS:                                               ║
+# ║  • FACT_RECOVERY_TRANSACTION: amount (NOT recovery_amount),            ║
+# ║    transaction_date (NOT recovery_date)                                ║
+# ║  • FACT_DPD_HISTORY: bucket (NOT dpd_bucket)                          ║
+# ║  • FACT_LTV_SNAPSHOT: ltv (NOT ltv_ratio)                             ║
+# ║  • DIM_COLLATERAL_TYPE: collateral_type_name (NOT collateral_type)    ║
+# ║  • FACT_LOAN_DAILY_SNAPSHOT: total_outstanding (NOT balance)           ║
+# ║  • FACT_APPLICATION_DECISION: decision_outcome (NOT application_status)║
+# ╚══════════════════════════════════════════════════════════════════════════╝
+
+joins:
+
+  # ── FACT_LOAN_APPLICATION ──────────────────────────────────────────────────
+  - name: application_to_customer
+    left_table: FACT_LOAN_APPLICATION
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_LOAN_APPLICATION.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: application_to_branch
+    left_table: FACT_LOAN_APPLICATION
+    right_table: DIM_BRANCH
+    join_type: left
+    join_on: "FACT_LOAN_APPLICATION.dim_branch_id = DIM_BRANCH.dim_branch_id"
+    active_slice: "DIM_BRANCH.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: application_to_product
+    left_table: FACT_LOAN_APPLICATION
+    right_table: DIM_PRODUCT
+    join_type: inner
+    join_on: "FACT_LOAN_APPLICATION.dim_product_id = DIM_PRODUCT.dim_product_id"
+    active_slice: "DIM_PRODUCT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: application_to_channel
+    left_table: FACT_LOAN_APPLICATION
+    right_table: DIM_CHANNEL
+    join_type: left
+    join_on: "FACT_LOAN_APPLICATION.dim_channel_id = DIM_CHANNEL.dim_channel_id"
+    active_slice: "DIM_CHANNEL.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: application_to_rejection_reason
+    left_table: FACT_LOAN_APPLICATION
+    right_table: DIM_REJECTION_REASON
+    join_type: left
+    join_on: "FACT_LOAN_APPLICATION.dim_rejection_reason_id = DIM_REJECTION_REASON.dim_rejection_reason_id"
+    fk_type: surrogate_key
+
+  # FIX: DB has application_date DATE, NOT dim_application_date_id FK
+  - name: application_to_date
+    left_table: FACT_LOAN_APPLICATION
+    right_table: DIM_DATE
+    join_type: inner
+    join_on: "FACT_LOAN_APPLICATION.application_date = DIM_DATE.date_value"
+    fk_type: date_column
+    date_column: application_date
+
+  # ── FACT_APPLICATION_DECISION ──────────────────────────────────────────────
+  - name: decision_to_customer
+    left_table: FACT_APPLICATION_DECISION
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_APPLICATION_DECISION.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: decision_to_product
+    left_table: FACT_APPLICATION_DECISION
+    right_table: DIM_PRODUCT
+    join_type: inner
+    join_on: "FACT_APPLICATION_DECISION.dim_product_id = DIM_PRODUCT.dim_product_id"
+    active_slice: "DIM_PRODUCT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: decision_to_date
+    left_table: FACT_APPLICATION_DECISION
+    right_table: DIM_DATE
+    join_type: inner
+    join_on: "FACT_APPLICATION_DECISION.decision_date = DIM_DATE.date_value"
+    fk_type: date_column
+    date_column: decision_date
+
+  # ── FACT_CAM_RISK_SCORE ────────────────────────────────────────────────────
+  # FIX: DB has dim_customer_id + dim_product_id, NOT dim_credit_profile_id
+  - name: cam_to_customer
+    left_table: FACT_CAM_RISK_SCORE
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_CAM_RISK_SCORE.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: cam_to_product
+    left_table: FACT_CAM_RISK_SCORE
+    right_table: DIM_PRODUCT
+    join_type: inner
+    join_on: "FACT_CAM_RISK_SCORE.dim_product_id = DIM_PRODUCT.dim_product_id"
+    active_slice: "DIM_PRODUCT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: cam_to_credit_profile_via_customer
+    left_table: FACT_CAM_RISK_SCORE
+    right_table: DIM_CUSTOMER_CREDIT_PROFILE
+    join_type: left
+    join_on: "FACT_CAM_RISK_SCORE.dim_customer_id = DIM_CUSTOMER_CREDIT_PROFILE.dim_customer_id"
+    active_slice: "DIM_CUSTOMER_CREDIT_PROFILE.is_current = 1"
+    fk_type: surrogate_key
+    notes: "Join via dim_customer_id since FACT_CAM has no dim_credit_profile_id"
+
+  # ── FACT_LOAN_DAILY_SNAPSHOT ───────────────────────────────────────────────
+  - name: snapshot_to_account
+    left_table: FACT_LOAN_DAILY_SNAPSHOT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_LOAN_DAILY_SNAPSHOT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: snapshot_to_customer
+    left_table: FACT_LOAN_DAILY_SNAPSHOT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_LOAN_DAILY_SNAPSHOT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: snapshot_to_branch
+    left_table: FACT_LOAN_DAILY_SNAPSHOT
+    right_table: DIM_BRANCH
+    join_type: left
+    join_on: "FACT_LOAN_DAILY_SNAPSHOT.dim_branch_id = DIM_BRANCH.dim_branch_id"
+    active_slice: "DIM_BRANCH.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: snapshot_to_product
+    left_table: FACT_LOAN_DAILY_SNAPSHOT
+    right_table: DIM_PRODUCT
+    join_type: inner
+    join_on: "FACT_LOAN_DAILY_SNAPSHOT.dim_product_id = DIM_PRODUCT.dim_product_id"
+    active_slice: "DIM_PRODUCT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: snapshot_to_classification
+    left_table: FACT_LOAN_DAILY_SNAPSHOT
+    right_table: DIM_REGULATORY_CLASSIFICATION
+    join_type: left
+    join_on: "FACT_LOAN_DAILY_SNAPSHOT.dim_regulatory_classification_id = DIM_REGULATORY_CLASSIFICATION.dim_regulatory_classification_id"
+    fk_type: surrogate_key
+
+  - name: snapshot_to_gl_account
+    left_table: FACT_LOAN_DAILY_SNAPSHOT
+    right_table: DIM_GL_ACCOUNT
+    join_type: left
+    join_on: "FACT_LOAN_DAILY_SNAPSHOT.dim_gl_account_id = DIM_GL_ACCOUNT.dim_gl_account_id"
+    fk_type: surrogate_key
+
+  # FIX: DB has snapshot_date DATE, NOT dim_snapshot_date_id FK
+  - name: snapshot_to_date
+    left_table: FACT_LOAN_DAILY_SNAPSHOT
+    right_table: DIM_DATE
+    join_type: inner
+    join_on: "FACT_LOAN_DAILY_SNAPSHOT.snapshot_date = DIM_DATE.date_value"
+    fk_type: date_column
+    date_column: snapshot_date
+
+  # ── FACT_REPAYMENT_SCHEDULE ────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id, NO dim_product_id — join through DIM_LOAN_ACCOUNT for these
+  - name: repayment_to_account
+    left_table: FACT_REPAYMENT_SCHEDULE
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_REPAYMENT_SCHEDULE.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: repayment_to_customer
+    left_table: FACT_REPAYMENT_SCHEDULE
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_REPAYMENT_SCHEDULE.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: repayment_to_date
+    left_table: FACT_REPAYMENT_SCHEDULE
+    right_table: DIM_DATE
+    join_type: inner
+    join_on: "FACT_REPAYMENT_SCHEDULE.due_date = DIM_DATE.date_value"
+    fk_type: date_column
+    date_column: due_date
+
+  # ── FACT_PAYMENT_TRANSACTION ───────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: payment_to_account
+    left_table: FACT_PAYMENT_TRANSACTION
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_PAYMENT_TRANSACTION.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: payment_to_customer
+    left_table: FACT_PAYMENT_TRANSACTION
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_PAYMENT_TRANSACTION.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: payment_to_mode
+    left_table: FACT_PAYMENT_TRANSACTION
+    right_table: DIM_PAYMENT_MODE
+    join_type: left
+    join_on: "FACT_PAYMENT_TRANSACTION.dim_payment_mode_id = DIM_PAYMENT_MODE.dim_payment_mode_id"
+    fk_type: surrogate_key
+
+  # FIX: DB has transaction_date DATE, NOT dim_transaction_date_id FK
+  - name: payment_to_date
+    left_table: FACT_PAYMENT_TRANSACTION
+    right_table: DIM_DATE
+    join_type: inner
+    join_on: "FACT_PAYMENT_TRANSACTION.transaction_date = DIM_DATE.date_value"
+    fk_type: date_column
+    date_column: transaction_date
+
+  # ── FACT_DPD_HISTORY ───────────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  # NOTE: Column is 'bucket' (NOT 'dpd_bucket'), 'dpd' is the integer days-past-due
+  - name: dpd_to_account
+    left_table: FACT_DPD_HISTORY
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_DPD_HISTORY.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: dpd_to_customer
+    left_table: FACT_DPD_HISTORY
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_DPD_HISTORY.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: dpd_to_classification
+    left_table: FACT_DPD_HISTORY
+    right_table: DIM_REGULATORY_CLASSIFICATION
+    join_type: left
+    join_on: "FACT_DPD_HISTORY.dim_regulatory_classification_id = DIM_REGULATORY_CLASSIFICATION.dim_regulatory_classification_id"
+    fk_type: surrogate_key
+
+  - name: dpd_to_date
+    left_table: FACT_DPD_HISTORY
+    right_table: DIM_DATE
+    join_type: inner
+    join_on: "FACT_DPD_HISTORY.snapshot_date = DIM_DATE.date_value"
+    fk_type: date_column
+    date_column: snapshot_date
+
+  # ── FACT_NPA_EVENT ─────────────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: npa_to_account
+    left_table: FACT_NPA_EVENT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_NPA_EVENT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: npa_to_customer
+    left_table: FACT_NPA_EVENT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_NPA_EVENT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # FIX: DB column is from_classification_id (no dim_ prefix)
+  - name: npa_from_classification
+    left_table: FACT_NPA_EVENT
+    right_table: DIM_REGULATORY_CLASSIFICATION
+    join_type: left
+    join_on: "FACT_NPA_EVENT.from_classification_id = DIM_REGULATORY_CLASSIFICATION.dim_regulatory_classification_id"
+    alias: from_classification
+    fk_type: surrogate_key
+
+  # FIX: DB column is to_classification_id (no dim_ prefix)
+  - name: npa_to_classification
+    left_table: FACT_NPA_EVENT
+    right_table: DIM_REGULATORY_CLASSIFICATION
+    join_type: left
+    join_on: "FACT_NPA_EVENT.to_classification_id = DIM_REGULATORY_CLASSIFICATION.dim_regulatory_classification_id"
+    alias: to_classification
+    fk_type: surrogate_key
+
+  # ── FACT_PROVISIONING_SNAPSHOT ─────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: provisioning_to_account
+    left_table: FACT_PROVISIONING_SNAPSHOT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_PROVISIONING_SNAPSHOT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: provisioning_to_customer
+    left_table: FACT_PROVISIONING_SNAPSHOT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_PROVISIONING_SNAPSHOT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: provisioning_to_classification
+    left_table: FACT_PROVISIONING_SNAPSHOT
+    right_table: DIM_REGULATORY_CLASSIFICATION
+    join_type: left
+    join_on: "FACT_PROVISIONING_SNAPSHOT.dim_regulatory_classification_id = DIM_REGULATORY_CLASSIFICATION.dim_regulatory_classification_id"
+    fk_type: surrogate_key
+
+  # ── FACT_COLLECTION_CASE ───────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: collection_case_to_account
+    left_table: FACT_COLLECTION_CASE
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_COLLECTION_CASE.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: collection_case_to_customer
+    left_table: FACT_COLLECTION_CASE
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_COLLECTION_CASE.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: collection_case_to_collector
+    left_table: FACT_COLLECTION_CASE
+    right_table: DIM_COLLECTOR
+    join_type: left
+    join_on: "FACT_COLLECTION_CASE.dim_collector_id = DIM_COLLECTOR.dim_collector_id"
+    fk_type: surrogate_key
+
+  # ── FACT_COLLECTION_ACTIVITY ───────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: collection_activity_to_account
+    left_table: FACT_COLLECTION_ACTIVITY
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_COLLECTION_ACTIVITY.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: collection_activity_to_customer
+    left_table: FACT_COLLECTION_ACTIVITY
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_COLLECTION_ACTIVITY.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # FIX: DB column is dim_collection_outcome_id (not dim_outcome_id)
+  - name: collection_activity_to_outcome
+    left_table: FACT_COLLECTION_ACTIVITY
+    right_table: DIM_COLLECTION_OUTCOME
+    join_type: left
+    join_on: "FACT_COLLECTION_ACTIVITY.dim_collection_outcome_id = DIM_COLLECTION_OUTCOME.dim_collection_outcome_id"
+    fk_type: surrogate_key
+
+  # ── FACT_COLLATERAL_MASTER ─────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: collateral_master_to_account
+    left_table: FACT_COLLATERAL_MASTER
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_COLLATERAL_MASTER.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: collateral_master_to_customer
+    left_table: FACT_COLLATERAL_MASTER
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_COLLATERAL_MASTER.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: collateral_master_to_type
+    left_table: FACT_COLLATERAL_MASTER
+    right_table: DIM_COLLATERAL_TYPE
+    join_type: inner
+    join_on: "FACT_COLLATERAL_MASTER.dim_collateral_type_id = DIM_COLLATERAL_TYPE.dim_collateral_type_id"
+    fk_type: surrogate_key
+
+  # ── FACT_COLLATERAL_VALUATION_SNAPSHOT ──────────────────────────────────────
+  - name: collateral_valuation_to_type
+    left_table: FACT_COLLATERAL_VALUATION_SNAPSHOT
+    right_table: DIM_COLLATERAL_TYPE
+    join_type: left
+    join_on: "FACT_COLLATERAL_VALUATION_SNAPSHOT.dim_collateral_type_id = DIM_COLLATERAL_TYPE.dim_collateral_type_id"
+    fk_type: surrogate_key
+
+  # ── FACT_LTV_SNAPSHOT ──────────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  # NOTE: Column is 'ltv' (NOT 'ltv_ratio')
+  - name: ltv_to_account
+    left_table: FACT_LTV_SNAPSHOT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_LTV_SNAPSHOT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: ltv_to_customer
+    left_table: FACT_LTV_SNAPSHOT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_LTV_SNAPSHOT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_WRITE_OFF_EVENT ───────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: writeoff_to_account
+    left_table: FACT_WRITE_OFF_EVENT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_WRITE_OFF_EVENT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: writeoff_to_customer
+    left_table: FACT_WRITE_OFF_EVENT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_WRITE_OFF_EVENT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: writeoff_to_reason
+    left_table: FACT_WRITE_OFF_EVENT
+    right_table: DIM_WRITE_OFF_REASON
+    join_type: left
+    join_on: "FACT_WRITE_OFF_EVENT.dim_write_off_reason_id = DIM_WRITE_OFF_REASON.dim_write_off_reason_id"
+    fk_type: surrogate_key
+
+  # ── FACT_SETTLEMENT_EVENT ──────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: settlement_to_account
+    left_table: FACT_SETTLEMENT_EVENT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_SETTLEMENT_EVENT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: settlement_to_customer
+    left_table: FACT_SETTLEMENT_EVENT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_SETTLEMENT_EVENT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_RESTRUCTURING_EVENT ───────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: restructuring_to_account
+    left_table: FACT_RESTRUCTURING_EVENT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_RESTRUCTURING_EVENT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: restructuring_to_customer
+    left_table: FACT_RESTRUCTURING_EVENT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_RESTRUCTURING_EVENT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: restructuring_to_reason
+    left_table: FACT_RESTRUCTURING_EVENT
+    right_table: DIM_RESTRUCTURING_REASON
+    join_type: left
+    join_on: "FACT_RESTRUCTURING_EVENT.dim_restructuring_reason_id = DIM_RESTRUCTURING_REASON.dim_restructuring_reason_id"
+    fk_type: surrogate_key
+
+  # ── FACT_GL_LOAN_BALANCE_SNAPSHOT ──────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: gl_to_account
+    left_table: FACT_GL_LOAN_BALANCE_SNAPSHOT
+    right_table: DIM_GL_ACCOUNT
+    join_type: inner
+    join_on: "FACT_GL_LOAN_BALANCE_SNAPSHOT.dim_gl_account_id = DIM_GL_ACCOUNT.dim_gl_account_id"
+    fk_type: surrogate_key
+
+  - name: gl_to_loan_account
+    left_table: FACT_GL_LOAN_BALANCE_SNAPSHOT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_GL_LOAN_BALANCE_SNAPSHOT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: gl_to_customer
+    left_table: FACT_GL_LOAN_BALANCE_SNAPSHOT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_GL_LOAN_BALANCE_SNAPSHOT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_CUSTOMER_EXPOSURE_SNAPSHOT ─────────────────────────────────────────
+  - name: exposure_to_customer
+    left_table: FACT_CUSTOMER_EXPOSURE_SNAPSHOT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_CUSTOMER_EXPOSURE_SNAPSHOT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_MORATORIUM_PERIOD ─────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: moratorium_to_account
+    left_table: FACT_MORATORIUM_PERIOD
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_MORATORIUM_PERIOD.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: moratorium_to_customer
+    left_table: FACT_MORATORIUM_PERIOD
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_MORATORIUM_PERIOD.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_LEGAL_CASE ────────────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: legal_to_account
+    left_table: FACT_LEGAL_CASE
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_LEGAL_CASE.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: legal_to_customer
+    left_table: FACT_LEGAL_CASE
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_LEGAL_CASE.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_FIELD_VISIT ───────────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: field_visit_to_account
+    left_table: FACT_FIELD_VISIT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_FIELD_VISIT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: field_visit_to_customer
+    left_table: FACT_FIELD_VISIT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_FIELD_VISIT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: field_visit_to_collector
+    left_table: FACT_FIELD_VISIT
+    right_table: DIM_COLLECTOR
+    join_type: left
+    join_on: "FACT_FIELD_VISIT.dim_collector_id = DIM_COLLECTOR.dim_collector_id"
+    fk_type: surrogate_key
+
+  # ── FACT_INTEREST_ACCRUAL_SNAPSHOT ─────────────────────────────────────────
+  # NOTE: NO dim_branch_id, NO dim_product_id — join through DIM_LOAN_ACCOUNT for these
+  - name: interest_accrual_to_account
+    left_table: FACT_INTEREST_ACCRUAL_SNAPSHOT
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_INTEREST_ACCRUAL_SNAPSHOT.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: interest_accrual_to_customer
+    left_table: FACT_INTEREST_ACCRUAL_SNAPSHOT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_INTEREST_ACCRUAL_SNAPSHOT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_FEE_CHARGE_TRANSACTION ────────────────────────────────────────────
+  # NOTE: NO dim_branch_id, NO dim_product_id — join through DIM_LOAN_ACCOUNT for these
+  - name: fee_charge_to_account
+    left_table: FACT_FEE_CHARGE_TRANSACTION
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_FEE_CHARGE_TRANSACTION.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: fee_charge_to_customer
+    left_table: FACT_FEE_CHARGE_TRANSACTION
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_FEE_CHARGE_TRANSACTION.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_PROMISE_TO_PAY ────────────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  - name: promise_to_account
+    left_table: FACT_PROMISE_TO_PAY
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_PROMISE_TO_PAY.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: promise_to_customer
+    left_table: FACT_PROMISE_TO_PAY
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_PROMISE_TO_PAY.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_RECOVERY_TRANSACTION ──────────────────────────────────────────────
+  # NOTE: NO dim_branch_id — join through DIM_LOAN_ACCOUNT → FACT_LOAN_DAILY_SNAPSHOT for branch data
+  # NOTE: Column is 'amount' (NOT 'recovery_amount'), 'transaction_date' (NOT 'recovery_date')
+  - name: recovery_to_account
+    left_table: FACT_RECOVERY_TRANSACTION
+    right_table: DIM_LOAN_ACCOUNT
+    join_type: inner
+    join_on: "FACT_RECOVERY_TRANSACTION.dim_loan_account_id = DIM_LOAN_ACCOUNT.dim_loan_account_id"
+    active_slice: "DIM_LOAN_ACCOUNT.is_current = 1"
+    fk_type: surrogate_key
+
+  - name: recovery_to_customer
+    left_table: FACT_RECOVERY_TRANSACTION
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "FACT_RECOVERY_TRANSACTION.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ── FACT_DATA_QUALITY_ISSUE ────────────────────────────────────────────────
+  # NOTE: FACT_DATA_QUALITY_ISSUE has NO foreign keys to dimension tables.
+  # It uses entity_type + entity_key (strings) to reference other entities.
+  # Do NOT try to join it to DIM_LOAN_ACCOUNT or any dimension table via surrogate keys.
+
+  # ── Dimension Hierarchies ──────────────────────────────────────────────────
+  - name: account_to_customer
+    left_table: DIM_LOAN_ACCOUNT
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "DIM_LOAN_ACCOUNT.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key
+
+  # ╔═══════════════════════════════════════════════════════════════════╗
+  # ║  IMPORTANT: DIM_LOAN_ACCOUNT does NOT have dim_product_id or     ║
+  # ║  dim_branch_id.  To reach DIM_PRODUCT or DIM_BRANCH from         ║
+  # ║  DIM_LOAN_ACCOUNT you MUST go through FACT_LOAN_DAILY_SNAPSHOT:  ║
+  # ║                                                                   ║
+  # ║  DIM_LOAN_ACCOUNT                                                 ║
+  # ║    → FACT_LOAN_DAILY_SNAPSHOT  (on dim_loan_account_id)           ║
+  # ║      → DIM_BRANCH             (on dim_branch_id)                 ║
+  # ║      → DIM_PRODUCT            (on dim_product_id)                ║
+  # ╚═══════════════════════════════════════════════════════════════════╝
+
+  - name: credit_profile_to_customer
+    left_table: DIM_CUSTOMER_CREDIT_PROFILE
+    right_table: DIM_CUSTOMER
+    join_type: inner
+    join_on: "DIM_CUSTOMER_CREDIT_PROFILE.dim_customer_id = DIM_CUSTOMER.dim_customer_id"
+    active_slice: "DIM_CUSTOMER.is_current = 1"
+    fk_type: surrogate_key

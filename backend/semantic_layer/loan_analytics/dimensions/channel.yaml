@@ -1,0 +1,30 @@
+# Channel dimensions for Loan Analytics
+dimensions:
+  - name: dim_channel_id
+    id: dim_loan_chan_pk
+    category: identity
+    data_type: bigint
+    cardinality: high
+    source_table: DIM_CHANNEL
+    source_column: dim_channel_id
+    description: "Surrogate primary key for DIM_CHANNEL. Use this column for all JOINs to fact tables (NOT channel_id)."
+    is_primary_key: true
+
+  - name: channel_name
+    id: dim_loan_chan_001
+    category: channel
+    data_type: string
+    cardinality: low
+    source_table: DIM_CHANNEL
+    source_column: channel_name
+    description: "Name of the origination or servicing channel"
+
+  - name: channel_type
+    id: dim_loan_chan_002
+    category: channel
+    data_type: string
+    cardinality: low
+    source_table: DIM_CHANNEL
+    source_column: channel_type
+    description: "Type of channel (e.g., Branch, Online, DSA, Mobile)"
+    allowed_values: ["Branch", "Online", "DSA", "Mobile", "Partner"]

@@ -1,0 +1,180 @@
+# ════════════════════════════════════════════════════════════════════════════
+# Validation Rules — Loan Analytics Domain
+# Rules applied by sql_validator_agent to catch domain-specific SQL errors.
+# ════════════════════════════════════════════════════════════════════════════
+
+validation_rules:
+
+  # ── SCD2 Filter Rules ──────────────────────────────────────────────────────
+  - rule_id: SCD2_CURRENT_FILTER
+    description: >
+      All SCD2 dimension tables MUST include is_current = 1 filter unless
+      the query explicitly asks for historical records.
+    severity: error
+    applies_to_tables:
+      - DIM_CUSTOMER
+      - DIM_LOAN_ACCOUNT
+      - DIM_PRODUCT
+      - DIM_BRANCH
+      - DIM_CHANNEL
+      - DIM_CUSTOMER_CREDIT_PROFILE
+    check: >
+      If any of these tables are joined, verify the WHERE or JOIN condition
+      includes "table.is_current = 1". Exception: queries about historical
+      changes, SCD2 analysis, or "as-of date" requests.
+    fix_suggestion: "Add AND {table}.is_current = 1 to the JOIN or WHERE clause"
+
+  # ── Snapshot Date Rules ────────────────────────────────────────────────────
+  - rule_id: SNAPSHOT_DATE_FILTER
+    description: >
+      Snapshot fact tables should filter by snapshot_date. Without a date
+      filter, the query will aggregate across all dates and give wrong results.
+    severity: error
+    applies_to_tables:
+      - FACT_LOAN_DAILY_SNAPSHOT
+      - FACT_DPD_HISTORY
+      - FACT_PROVISIONING_SNAPSHOT
+      - FACT_INTEREST_ACCRUAL_SNAPSHOT
+      - FACT_COLLATERAL_VALUATION_SNAPSHOT
+      - FACT_LTV_SNAPSHOT
+      - FACT_GL_LOAN_BALANCE_SNAPSHOT
+      - FACT_CUSTOMER_EXPOSURE_SNAPSHOT
+    check: >
+      Verify query includes a snapshot_date filter. Common patterns:
+      - snapshot_date = (SELECT MAX(snapshot_date) FROM table) for latest
+      - snapshot_date BETWEEN @start AND @end for range
+      - snapshot_date = @date for specific date
+    fix_suggestion: "Add WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM {table})"
+
+  # ── Date Column Join Rules ─────────────────────────────────────────────────
+  - rule_id: DATE_COLUMN_NOT_FK
+    description: >
+      Date columns in fact tables are DATE type, NOT FK integers.
+      Do NOT join application_date, snapshot_date, transaction_date to
+      DIM_DATE.dim_date_id. Join to DIM_DATE.date_value instead.
+    severity: error
+    affected_columns:
+      - FACT_LOAN_APPLICATION.application_date
+      - FACT_LOAN_DAILY_SNAPSHOT.snapshot_date
+      - FACT_PAYMENT_TRANSACTION.transaction_date
+      - FACT_DPD_HISTORY.snapshot_date
+      - FACT_APPLICATION_DECISION.decision_date
+      - FACT_REPAYMENT_SCHEDULE.due_date
+    check: >
+      If joining a fact table date column to DIM_DATE, ensure the join is
+      on DIM_DATE.date_value (DATE type), not DIM_DATE.dim_date_id (INT).
+    fix_suggestion: "Change join to {fact_table}.{date_col} = DIM_DATE.date_value"
+
+  # ── NPA Classification FK Rules ────────────────────────────────────────────
+  - rule_id: NPA_FK_NO_DIM_PREFIX
+    description: >
+      FACT_NPA_EVENT uses from_classification_id and to_classification_id
+      (without dim_ prefix). Do NOT use dim_from_classification_id.
+    severity: error
+    applies_to_tables: [FACT_NPA_EVENT]
+    check: >
+      Verify NPA event joins use from_classification_id and to_classification_id,
+      not dim_from_classification_id or dim_to_classification_id.
+
+  # ── Value Range Rules ──────────────────────────────────────────────────────
+  - rule_id: PERCENTAGE_RANGE
+    description: Percentage values should be between 0 and 100
+    severity: warning
+    applies_to_columns:
+      - provision_percentage
+      - interest_rate
+      - ltv_ratio
+      - approval_rate
+    check: "Computed percentages should be * 100.0 if using ratio, not * 10000"
+
+  - rule_id: DPD_DAYS_NON_NEGATIVE
+    description: DPD days should be >= 0. Negative DPD is invalid.
+    severity: warning
+    applies_to_columns: [dpd_days]
+    check: "DPD filtering should use dpd_days > 0 for delinquent, dpd_days = 0 for current"
+
+  - rule_id: APPLICATION_STATUS_VALUES
+    description: >
+      Valid application_status values are: SUBMITTED, UNDER_REVIEW, APPROVED,
+      REJECTED, DISBURSED, CANCELLED. Do not use other values.
+    severity: warning
+    applies_to_columns: [application_status]
+    valid_values: [SUBMITTED, UNDER_REVIEW, APPROVED, REJECTED, DISBURSED, CANCELLED]
+    check: "String comparison should be case-sensitive matching these exact values"
+
+  - rule_id: NPA_EVENT_TYPE_VALUES
+    description: >
+      Valid event_type values in FACT_NPA_EVENT: SLIPPAGE (standard to NPA),
+      UPGRADE (NPA to standard), TRANSITION (NPA category change).
+    severity: warning
+    applies_to_columns: [event_type]
+    valid_values: [SLIPPAGE, UPGRADE, TRANSITION]
+
+  - rule_id: ASSET_CLASSIFICATION_VALUES
+    description: >
+      Valid asset_classification values in DIM_REGULATORY_CLASSIFICATION:
+      Standard, SMA-0, SMA-1, SMA-2, Substandard, Doubtful, Loss.
+    severity: warning
+    applies_to_columns: [asset_classification]
+    valid_values: [Standard, SMA-0, SMA-1, SMA-2, Substandard, Doubtful, Loss]
+
+  # ── Join Safety Rules ──────────────────────────────────────────────────────
+  - rule_id: AVOID_CROSS_JOIN
+    description: Never produce a CROSS JOIN or Cartesian product
+    severity: error
+    check: "Ensure all table references are properly joined with ON clauses"
+
+  - rule_id: COLLECTION_OUTCOME_FK
+    description: >
+      FACT_COLLECTION_ACTIVITY uses dim_collection_outcome_id (not dim_outcome_id).
+    severity: error
+    applies_to_tables: [FACT_COLLECTION_ACTIVITY]
+    check: "Join to DIM_COLLECTION_OUTCOME via dim_collection_outcome_id"
+
+  - rule_id: CAM_NO_CREDIT_PROFILE_FK
+    description: >
+      FACT_CAM_RISK_SCORE does NOT have dim_credit_profile_id.
+      It has dim_customer_id and dim_product_id. To get credit profile,
+      join via dim_customer_id to DIM_CUSTOMER_CREDIT_PROFILE.
+    severity: error
+    applies_to_tables: [FACT_CAM_RISK_SCORE]
+    check: "Do not reference dim_credit_profile_id on FACT_CAM_RISK_SCORE"
+
+  # ── Aggregation Rules ──────────────────────────────────────────────────────
+  - rule_id: DIVISION_BY_ZERO
+    description: Always use NULLIF to prevent division by zero
+    severity: error
+    check: >
+      Any division operation should use NULLIF(denominator, 0) to avoid
+      divide-by-zero errors. Example: x * 100.0 / NULLIF(y, 0)
+    fix_suggestion: "Wrap denominator in NULLIF({expr}, 0)"
+
+  - rule_id: DECIMAL_PRECISION
+    description: >
+      Use 100.0 (not 100) for percentage calculations to avoid integer division.
+      SQL Server integer division truncates: 3/4 = 0, but 3*100.0/4 = 75.0.
+    severity: warning
+    check: "Ensure at least one operand is DECIMAL/FLOAT in division"
+
+  # ── SQL Server Specific Rules ──────────────────────────────────────────────
+  - rule_id: TOP_NOT_LIMIT
+    description: >
+      This is SQL Server (T-SQL). Use SELECT TOP N, not LIMIT N.
+      Use OFFSET/FETCH for pagination if needed.
+    severity: error
+    check: "Replace LIMIT with TOP; LIMIT is MySQL/PostgreSQL syntax"
+    fix_suggestion: "Change 'LIMIT N' to 'TOP N' after SELECT"
+
+  - rule_id: FORMAT_DATE
+    description: >
+      Use FORMAT(date_col, 'yyyy-MM') for monthly grouping in SQL Server,
+      not DATE_FORMAT or TO_CHAR.
+    severity: warning
+    check: "Use T-SQL FORMAT() function for date formatting"
+
+  - rule_id: ISNULL_NOT_IFNULL
+    description: >
+      Use ISNULL() or COALESCE() in SQL Server, not IFNULL() (MySQL)
+      or NVL() (Oracle).
+    severity: error
+    check: "Replace IFNULL/NVL with ISNULL or COALESCE"

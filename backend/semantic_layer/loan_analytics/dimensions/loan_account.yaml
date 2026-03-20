@@ -1,0 +1,58 @@
+# Loan Account dimensions for Loan Analytics
+dimensions:
+  - name: dim_loan_account_id
+    id: dim_loan_acc_pk
+    category: identity
+    data_type: bigint
+    cardinality: high
+    source_table: DIM_LOAN_ACCOUNT
+    source_column: dim_loan_account_id
+    description: "Surrogate primary key for DIM_LOAN_ACCOUNT. Use this column for all JOINs to fact tables."
+    is_primary_key: true
+
+  - name: loan_account_id
+    id: dim_loan_acc_001
+    category: identity
+    data_type: string
+    cardinality: high
+    source_table: DIM_LOAN_ACCOUNT
+    source_column: loan_account_id
+    description: "Unique identifier for the loan account"
+
+  - name: loan_type
+    id: dim_loan_acc_002
+    category: product
+    data_type: string
+    cardinality: low
+    source_table: DIM_LOAN_ACCOUNT
+    source_column: loan_type
+    description: "Type of loan (e.g., Personal, Home, Auto)"
+
+  - name: loan_status
+    id: dim_loan_acc_003
+    category: status
+    data_type: string
+    cardinality: low
+    source_table: DIM_LOAN_ACCOUNT
+    source_column: status
+    description: "Current status of the loan account"
+    allowed_values: ["ACTIVE", "CLOSED", "DELINQUENT", "WRITTEN_OFF", "RESTRUCTURED"]
+
+  - name: product_category
+    id: dim_loan_acc_004
+    category: product
+    data_type: string
+    cardinality: low
+    source_table: DIM_LOAN_ACCOUNT
+    source_column: product_category
+    description: "High-level product category"
+
+  - name: original_tenor
+    id: dim_loan_acc_005
+    category: term
+    data_type: integer
+    cardinality: medium
+    source_table: DIM_LOAN_ACCOUNT
+    source_column: original_tenor_months
+    description: "Original loan duration in months"
+    unit: months

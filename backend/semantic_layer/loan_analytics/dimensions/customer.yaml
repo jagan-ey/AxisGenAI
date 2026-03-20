@@ -1,0 +1,68 @@
+# Customer dimensions for Loan Analytics
+dimensions:
+  - name: dim_customer_id
+    id: dim_loan_cust_pk
+    category: identity
+    data_type: bigint
+    cardinality: high
+    source_table: DIM_CUSTOMER
+    source_column: dim_customer_id
+    description: "Surrogate primary key for DIM_CUSTOMER. Use this column for all JOINs to fact tables."
+    is_primary_key: true
+
+  - name: customer_id
+    id: dim_loan_cust_001
+    category: identity
+    data_type: string
+    cardinality: high
+    source_table: DIM_CUSTOMER
+    source_column: customer_id
+    description: "Unique identifier for the customer"
+
+  - name: customer_name
+    id: dim_loan_cust_002
+    category: identity
+    data_type: string
+    cardinality: high
+    source_table: DIM_CUSTOMER
+    source_column: customer_name
+    description: "Full name of the customer"
+
+  - name: customer_type
+    id: dim_loan_cust_003
+    category: demographic
+    data_type: string
+    cardinality: low
+    source_table: DIM_CUSTOMER
+    source_column: customer_type
+    description: "Type of customer (e.g., Individual, Corporate)"
+    allowed_values: ["Individual", "Corporate", "SME"]
+
+  - name: risk_segment
+    id: dim_loan_cust_004
+    category: risk
+    data_type: string
+    cardinality: low
+    source_table: DIM_CUSTOMER
+    source_column: risk_segment
+    description: "Risk segmentation of the customer"
+    allowed_values: ["Low", "Medium", "High", "Very High"]
+
+  - name: domicile_state
+    id: dim_loan_cust_005
+    category: geography
+    data_type: string
+    cardinality: medium
+    source_table: DIM_CUSTOMER
+    source_column: domicile_state
+    description: "The state where the customer is located"
+
+  - name: kyc_status
+    id: dim_loan_cust_006
+    category: compliance
+    data_type: string
+    cardinality: low
+    source_table: DIM_CUSTOMER
+    source_column: kyc_status
+    description: "Current KYC verification status"
+    allowed_values: ["Verified", "Pending", "Expired", "Not Started"]

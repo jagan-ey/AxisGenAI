@@ -1,0 +1,66 @@
+# Metric: Interest Accrued
+name: interest_accrued
+id: metric_loan_009
+version: "1.0.0"
+category: servicing
+
+definition: "Total interest accrued across all loans on a given snapshot date"
+formula: "SUM(accrued_interest)"
+
+data_type: decimal
+unit: currency
+grain: daily_snapshot
+
+source_table: FACT_INTEREST_ACCRUAL_SNAPSHOT
+source_column: accrued_interest
+
+dimensions:
+  - loan_account_id
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+
+certified: true
+owner: Finance Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total accrued interest as of today?"
+  - "Show interest accrual trend over the last quarter"
+
+---
+# Metric: Fee Income
+name: fee_income
+id: metric_loan_010
+version: "1.0.0"
+category: servicing
+
+definition: "Total fee and charge income collected"
+formula: "SUM(amount)"
+
+data_type: decimal
+unit: currency
+grain: transaction
+
+source_table: FACT_FEE_CHARGE_TRANSACTION
+source_column: amount
+
+dimensions:
+  - loan_account_id
+  - fee_type
+  - transaction_date
+
+allowed_filters:
+  - transaction_date
+  - fee_type
+
+certified: true
+owner: Finance Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is total fee income this month?"
+  - "Show fee income breakdown by fee type"

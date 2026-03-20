@@ -13,7 +13,8 @@ from app.core.database import get_engine, get_db, get_kb_engine, get_kb_db
 from app.core.config import settings
 from app.services.vector_knowledge_base import get_vector_knowledge_base
 from app.services.prompt_loader import get_prompt_loader
-from langchain_openai import AzureChatOpenAI
+from app.services.orchestrator_agent import get_semantic_layer_service
+from app.core.llm_factory import get_llm
 from langchain_core.messages import SystemMessage, HumanMessage
 
 _logger = logging.getLogger(__name__)
@@ -36,15 +37,9 @@ class KnowledgeBaseProcessor:
             return
         
         try:
-            self._llm = AzureChatOpenAI(
-                azure_endpoint=settings.AZURE_ENDPOINT,
-                api_key=settings.OPENAI_API_KEY,
-                api_version=settings.AZURE_API_VERSION,
-                deployment_name=settings.AZURE_DEPLOYMENT_NAME,
-                temperature=0.0
-            )
+            self._llm = get_llm(temperature=0.0)
             self._initialized = True
-            _logger.info("✅ Knowledge base processor LLM initialized")
+            _logger.info(f"✅ Knowledge base processor LLM initialized (provider: {settings.LLM_PROVIDER})")
         except Exception as e:
             _logger.error(f"Failed to initialize LLM: {e}")
             raise
@@ -374,7 +369,8 @@ Primary Key: {is_primary_key}
         self,
         db: Session,
         include_schema: bool = True,
-        include_sample_data: bool = True
+        include_sample_data: bool = True,
+        include_semantic_layer: bool = True
     ) -> Dict[str, int]:
         """
         Build complete knowledge base from all sources
@@ -386,7 +382,8 @@ Primary Key: {is_primary_key}
         
         stats = {
             'schema_chunks': 0,
-            'data_chunks': 0
+            'data_chunks': 0,
+            'semantic_layer_chunks': 0
         }
         
         if include_schema:
@@ -395,10 +392,62 @@ Primary Key: {is_primary_key}
         if include_sample_data:
             stats['data_chunks'] = self.process_sample_data(db)
         
+        if include_semantic_layer:
+            stats['semantic_layer_chunks'] = self.process_semantic_layer()
+        
         total = sum(stats.values())
         _logger.info(f"✅ Knowledge base build complete! Total chunks: {total}")
         _logger.info(f"   - Schema: {stats['schema_chunks']}")
         _logger.info(f"   - Sample Data: {stats['data_chunks']}")
+        _logger.info(f"   - Semantic Layer: {stats['semantic_layer_chunks']}")
         
         return stats
+
+    def process_semantic_layer(self) -> int:
+        """
+        Export semantic layer YAML artifacts as high-priority ChromaDB chunks (Tier 3).
+
+        Uses ``SemanticLayerService.get_chromadb_chunks()`` to produce text
+        chunks from metrics, dimensions, joins, glossary, KPIs, templates,
+        and validation rules.  Each chunk is stored with ``priority: high``
+        metadata so the retriever can boost them during similarity search.
+
+        Returns:
+            Number of knowledge chunks upserted.
+        """
+        chunks_created = 0
+        try:
+            sls = get_semantic_layer_service()
+            if sls is None:
+                _logger.info("Semantic layer service not available — skipping Tier 3 export")
+                return 0
+
+            chunks = sls.get_chromadb_chunks()
+            if not chunks:
+                _logger.info("Semantic layer returned 0 chunks")
+                return 0
+
+            _logger.info(f"Ingesting {len(chunks)} semantic-layer chunks into ChromaDB …")
+
+            for chunk in chunks:
+                content = chunk.get("content", "")
+                if not content:
+                    continue
+
+                self.vector_kb.add_knowledge(
+                    content=content,
+                    metadata={
+                        "type": chunk.get("type", "semantic_layer"),
+                        "source": "semantic_layer_yaml",
+                        "priority": "high",
+                        "artifact_name": chunk.get("name", ""),
+                    },
+                )
+                chunks_created += 1
+
+            _logger.info(f"✅ Semantic layer: {chunks_created} chunks ingested into ChromaDB")
+        except Exception as e:
+            _logger.error(f"Error processing semantic layer for ChromaDB: {e}", exc_info=True)
+
+        return chunks_created
 

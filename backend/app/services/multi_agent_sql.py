@@ -91,7 +91,7 @@ class MultiAgentSQLService:
         # Get schema info to help the agent
         try:
             schema_info = self._fallback_agent.get_schema_info()
-            schema_preview = schema_info[:500] if schema_info else "Available tables in database"
+            schema_preview = schema_info[:8000] if schema_info else "Available tables in database"  # Increased from 500 to cover more tables
         except:
             schema_preview = "Available tables in database"
         
@@ -102,9 +102,12 @@ Question: {original_question}
 
 Previous attempt error: {error if error else "Primary agent could not generate SQL"}
 
+Database Schema (USE ONLY THESE EXACT TABLE AND COLUMN NAMES):
+{schema_preview}
+
 Instructions:
 1. Analyze the question carefully
-2. Identify which tables and columns are needed
+2. Use ONLY table and column names from the schema above - DO NOT invent names
 3. Write a valid SQL Server SELECT query
 4. Use proper JOINs if multiple tables are needed
 5. Use TOP instead of LIMIT for SQL Server

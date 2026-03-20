@@ -13,6 +13,12 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 8000
     
+    # LLM Provider Configuration
+    LLM_PROVIDER: str = Field(
+        default="azure",
+        validation_alias=AliasChoices("LLM_PROVIDER"),
+    )
+    
     # Azure OpenAI Configuration
     # Supports BOTH legacy env vars and the new AZURE_OPENAI_* env vars
     OPENAI_API_KEY: str = Field(
@@ -24,14 +30,25 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("AZURE_OPENAI_ENDPOINT", "AZURE_ENDPOINT"),
     )
     AZURE_DEPLOYMENT_NAME: str = Field(
-        default="gpt-4o",
+        default="gpt-4o-mini",
         validation_alias=AliasChoices("AZURE_OPENAI_CHAT_DEPLOYMENT", "AZURE_DEPLOYMENT_NAME"),
     )
     AZURE_API_VERSION: str = Field(
         default="2025-01-01-preview",
         validation_alias=AliasChoices("AZURE_OPENAI_API_VERSION", "AZURE_API_VERSION"),
     )
-    LLM_TEMPERATURE: float = 0.0  # Low temperature for deterministic SQL generation
+    
+    # Gemini Configuration
+    GEMINI_API_KEY: str = Field(
+        default="",
+        validation_alias=AliasChoices("GEMINI_API_KEY"),
+    )
+    GEMINI_MODEL: str = Field(
+        default="gemini-1.5-pro",
+        validation_alias=AliasChoices("GEMINI_MODEL"),
+    )
+    
+    LLM_TEMPERATURE: float = 0.3  # Low temperature for deterministic SQL generation
     
     # SQL Server Database (Main Application Database)
     # NOTE: These are development defaults. In production, set via environment variables.
@@ -60,7 +77,22 @@ class Settings(BaseSettings):
     QUERY_TIMEOUT: int = 30  # seconds (SQL Server may need more time)
     
     # Insight Agent Settings
-    INSIGHT_MIN_ROWS: int = 3  # Minimum rows required to generate visualizations
+    INSIGHT_ENABLED: bool = True  # Master switch to enable/disable insight generation entirely
+    INSIGHT_MIN_ROWS: int = 2 # Minimum rows required to generate visualizations
+    INSIGHT_DRILLDOWN_ENABLED: bool = True  # Enable auto drill-down "why" analysis
+    INSIGHT_DRILLDOWN_MAX_QUERIES: int = 3  # Max drill-down queries per insight
+    INSIGHT_DRILLDOWN_TIMEOUT: int = 5  # Seconds timeout per drill-down query
+
+    # LLM Response Caching
+    CACHE_ENABLED: bool = True  # Enable in-memory LLM response caching
+    CACHE_SQL_TTL: int = 3600  # TTL for SQL generation cache (seconds, default 1 hour)
+    CACHE_INSIGHT_TTL: int = 1800  # TTL for insight cache (seconds, default 30 min)
+    CACHE_ROUTING_TTL: int = 3600  # TTL for routing decision cache (seconds, default 1 hour)
+    CACHE_MAX_SIZE: int = 256  # Max entries per cache
+
+    # Data Masking
+    DATA_MASKING_ENABLED: bool = True  # Enable PII/financial data masking before LLM calls
+    DATA_MASKING_CATEGORIES: str = "pii,financial,regulatory,legal,quasi_pii"  # Comma-separated categories to mask
     
     # BIU SPOC Contact Information
     # NOTE: These are generic defaults. Configure via environment variables for production.
@@ -82,6 +114,11 @@ class Settings(BaseSettings):
     KNOWLEDGE_CHUNK_OVERLAP: int = 200  # Overlap between chunks
     MAX_RETRIEVAL_RESULTS: int = 5  # Max number of knowledge chunks to retrieve
     
+    # Semantic Layer Configuration
+    SEMANTIC_LAYER_ENABLED: bool = True  # Enable/disable semantic layer integration
+    SEMANTIC_LAYER_PATH: str = "semantic_layer/loan_analytics"  # Path to YAML files (relative to backend dir)
+    SEMANTIC_LAYER_MAX_CONTEXT_CHARS: int = 15000  # Max chars for Tier 2 resolved context per query (increased to accommodate 60+ joins)
+    
     # Prompt Configuration
     PROMPTS_FILE: str = "app/prompts/prompts.json"  # Path to prompts JSON file (relative to backend directory)
     
@@ -94,6 +131,14 @@ class Settings(BaseSettings):
     # These are common audit column names used across tables
     # Comma-separated list, checked in order of preference
     AUDIT_COLUMNS: str = "LAST_UPDATED_TS,INSERTED_ON,UPDATED_DATE,CREATED_DATE,MODIFIED_DATE"  # Common audit column names
+    
+    # ============================================
+    # Conversation Memory Configuration
+    # ============================================
+    # Maximum number of messages to retrieve from conversation history
+    MEMORY_MAX_HISTORY: int = 10
+    # How long a session is valid in hours (messages older than this are considered expired)
+    MEMORY_SESSION_TIMEOUT_HOURS: int = 24
     
     # ============================================
     # SSO/IAM Authentication Configuration

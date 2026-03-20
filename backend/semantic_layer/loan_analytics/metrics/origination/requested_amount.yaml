@@ -1,0 +1,35 @@
+# Metric: Requested Amount (Disbursement Volume)
+name: requested_amount
+id: metric_loan_005
+version: "1.0.0"
+category: origination
+
+definition: "Total amount requested across all loan applications"
+formula: "SUM(requested_amount)"
+
+data_type: decimal
+unit: currency
+grain: application
+
+source_table: FACT_LOAN_APPLICATION
+source_column: requested_amount
+
+dimensions:
+  - product_name
+  - branch_region
+  - channel_name
+  - risk_segment
+
+allowed_filters:
+  - application_date
+  - application_status
+  - product_name
+
+certified: true
+owner: Loan Origination Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total requested amount this month?"
+  - "Show requested vs approved amounts by product"

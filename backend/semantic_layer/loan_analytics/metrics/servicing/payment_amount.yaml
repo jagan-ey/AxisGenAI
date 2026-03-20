@@ -1,0 +1,34 @@
+# Metric: Payment Amount
+name: payment_amount
+id: metric_loan_008
+version: "1.0.0"
+category: servicing
+
+definition: "Total amount collected through repayments"
+formula: "SUM(amount)"
+
+data_type: decimal
+unit: currency
+grain: transaction
+
+source_table: FACT_PAYMENT_TRANSACTION
+source_column: amount
+
+dimensions:
+  - loan_account_id
+  - payment_mode
+  - transaction_date
+
+allowed_filters:
+  - transaction_date
+  - payment_mode
+
+certified: true
+owner: Finance & Servicing Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "What is the total collection amount this month?"
+  - "Show payment breakdown by payment mode"
+  - "Compare NACH vs UPI collections"

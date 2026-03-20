@@ -1,0 +1,48 @@
+# Provisioning Metrics
+
+# ── Provision Amount ────────────────────────────────────────────────────────
+name: provision_amount
+id: metric_loan_020
+version: "1.0.0"
+category: provisioning
+
+definition: "Total provisioning amount as per RBI/IRAC norms"
+formula: "SUM(provision_amount)"
+
+data_type: decimal
+unit: currency
+grain: daily_snapshot
+
+source_table: FACT_PROVISIONING_SNAPSHOT
+source_column: provision_amount
+
+dimensions:
+  - classification_name
+  - classification_stage
+  - loan_account_id
+  - branch_name
+  - product_name
+  - snapshot_date
+
+allowed_filters:
+  - snapshot_date
+  - classification_name
+
+certified: true
+owner: Finance & Risk Team
+effective_from: "2024-01-01"
+deprecated: false
+
+regulatory_citations:
+  - "RBI Master Direction on IRAC Norms"
+  - "Ind AS 109 Expected Credit Loss"
+
+notes:
+  - "Provisioning percentage applied per regulatory classification"
+  - "Must reconcile with GL balances"
+
+example_queries:
+  - "What is the total provision as of quarter end?"
+  - "Show provision breakdown by asset classification"
+  - "Trend of provisions over last 4 quarters"
+  - "What is the provision coverage ratio?"

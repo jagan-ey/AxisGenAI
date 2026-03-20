@@ -1,0 +1,38 @@
+# Metric: Rejection Count
+name: rejection_count
+id: metric_loan_004
+version: "1.0.0"
+category: origination
+
+definition: "Total number of loan applications rejected"
+formula: "COUNT(CASE WHEN application_status = 'REJECTED' THEN 1 END)"
+
+data_type: integer
+unit: applications
+grain: application
+
+source_table: FACT_LOAN_APPLICATION
+source_column: application_status
+
+dimensions:
+  - rejection_reason
+  - rejection_category
+  - branch_region
+  - product_name
+  - risk_segment
+  - channel_name
+
+allowed_filters:
+  - application_date
+  - rejection_reason
+  - branch_region
+
+certified: true
+owner: Risk Underwriting Team
+effective_from: "2024-01-01"
+deprecated: false
+
+example_queries:
+  - "How many applications were rejected last quarter?"
+  - "What are the top rejection reasons?"
+  - "Show rejection count by branch and reason"
